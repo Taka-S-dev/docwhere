@@ -147,29 +147,26 @@ def search(
     candidates: set[int] = set()
     sections_with: list[int] = []  # how many sections each term is in: a rare term says more
     deadline = time.monotonic() + SCAN_SECONDS
+    index.db.create_function("docwhere_log1p", 1, math.log1p, deterministic=True)
     for term in terms:
         if len(term) >= 3:
             sql = (
-                "SELECT c.id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN files f ON f.id = c.file_id"
-                f" WHERE chunks_fts MATCH ? AND {scope_sql} ORDER BY chunks_fts.rank LIMIT ?"
+                "SELECT c.id, count(*) OVER () FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid"
+                f" JOIN files f ON f.id = c.file_id WHERE chunks_fts MATCH ? AND {scope_sql} ORDER BY chunks_fts.rank LIMIT ?"
             )
-            args = ['"' + term.replace('"', '""') + '"']
+            rows, cut = _rows(index, sql, ['"' + term.replace('"', '""') + '"', *scope_args, CANDIDATES_PER_TERM], deadline)
         else:  # trigram needs 3+ characters; short terms fall back to a scan
-            like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            sql = (
-                "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id"
-                f" WHERE (c.title LIKE ? ESCAPE '\\' OR c.crumb LIKE ? ESCAPE '\\' OR c.body LIKE ? ESCAPE '\\')"
-                f" AND {scope_sql} LIMIT ?"
-            )
-            args = [like, like, like]
-        ids, cut = _ids(index, sql, [*args, *scope_args, CANDIDATES_PER_TERM], deadline)
-        if cut or len(ids) >= CANDIDATES_PER_TERM:
+            rows, cut = _short_term_rows(index, term, scope_sql, scope_args, deadline)
+        if cut or len(rows) >= CANDIDATES_PER_TERM:
             if capped is not None:
                 capped.append(term)
             if found is not None:
                 found["at_least"] = True
-        candidates.update(ids)
-        sections_with.append(len(ids))
+        candidates.update(r[0] for r in rows)
+        # every section it is in, not only the ones kept: counted as kept, a term in many more
+        # sections than CANDIDATES_PER_TERM weighed as rare as one in that many, and the order
+        # of the hits changed with the cap
+        sections_with.append(rows[0][1] if rows and len(rows[0]) > 1 else len(rows))
     if not candidates:
         return []
     commonest = max(sections_with)
@@ -725,18 +722,47 @@ def _scope(roots: list[Path], exts: list[str] | None) -> tuple[str, list]:
 
 def _ids(index: Index, sql: str, args: list, deadline: float) -> tuple[list[int], bool]:
     """The ids ``sql`` yields until ``deadline``; True when it was stopped there, the rest not seen."""
-    ids: list[int] = []
+    rows, cut = _rows(index, sql, args, deadline)
+    return [r[0] for r in rows], cut
+
+
+def _rows(index: Index, sql: str, args: list, deadline: float) -> tuple[list[tuple], bool]:
+    """The rows ``sql`` yields until ``deadline``; True when it was stopped there, the rest not seen."""
+    rows: list[tuple] = []
     index.db.set_progress_handler(lambda: time.monotonic() > deadline, 20000)
     try:
         for r in index.db.execute(sql, args):
-            ids.append(r[0])
+            rows.append(tuple(r))
     except sqlite3.OperationalError as e:
         if "interrupt" not in str(e):
             raise
-        return ids, True
+        return rows, True
     finally:
         index.db.set_progress_handler(None, 0)
-    return ids, False
+    return rows, False
+
+
+def _short_term_rows(index: Index, term: str, scope_sql: str, scope_args: list, deadline: float) -> tuple[list[tuple], bool]:
+    """The CANDIDATES_PER_TERM sections holding ``term`` (under three letters, which the
+    trigram index cannot find) that score_row would put first: the term in the heading, in a
+    parent heading, then most often in the text. Taken in the order the table holds them, a
+    common two-letter word kept the first sections it was found in, whatever they were, and
+    many of the best never reached the ranking. If the scan runs out of time before it can
+    sort, the sections it finds in a second more are taken as they come, rather than none.
+    Each row is (id, how many sections hold the term in all)."""
+    like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    low = term.lower()  # lower() in SQLite folds ASCII only, as LIKE does
+    where = (" FROM chunks c JOIN files f ON f.id = c.file_id"
+             " WHERE (c.title LIKE ? ESCAPE '\\' OR c.crumb LIKE ? ESCAPE '\\' OR c.body LIKE ? ESCAPE '\\')"
+             f" AND {scope_sql}")
+    order = (f" ORDER BY (instr(lower(c.title), ?) > 0) * {W_TITLE} + (instr(lower(c.crumb), ?) > 0) * {W_CRUMB}"
+             " + docwhere_log1p((length(c.body) - length(replace(lower(c.body), ?, ''))) / length(?)) DESC, c.id")
+    args = [like, like, like, *scope_args]
+    rows, cut = _rows(index, f"SELECT c.id, count(*) OVER (){where}{order} LIMIT ?",
+                      [*args, low, low, low, low, CANDIDATES_PER_TERM], deadline)
+    if cut and not rows:
+        rows, _ = _rows(index, f"SELECT c.id{where} LIMIT ?", [*args, CANDIDATES_PER_TERM], time.monotonic() + 1.0)
+    return rows, cut
 
 
 def _fetch(index: Index, ids: set[int]):

@@ -681,3 +681,16 @@ def test_a_pattern_is_matched_as_before_in_its_own_process(tmp_path, index):
     assert hit.terms == ["E1001", "E2002", "E3003"] and "stuck" not in found
     assert search(index, [root], [r"E1\d+", r"E9\d+"], regex=True, require_all=True) == []
     assert [h.title for h in search_names(index, [root], [r"^co.es"], regex=True)] == ["codes.txt"]
+
+
+def test_a_short_term_in_many_sections_still_brings_the_one_it_heads(tmp_path, index, monkeypatch):
+    root = tmp_path / "docs"
+    root.mkdir()
+    for i in range(12):
+        (root / f"a-{i:02d}.txt").write_text("土鍋で炊く。", encoding="utf-8")
+    (root / "z.md").write_text("# 土鍋の手入れ\n使ったら乾かす。\n", encoding="utf-8")  # read last
+    index.sync(root)
+    monkeypatch.setattr("docwhere.search.CANDIDATES_PER_TERM", 5)
+    capped = []
+    hits = search(index, [root], ["土鍋"], capped=capped)
+    assert Path(hits[0].path).name == "z.md" and capped == ["土鍋"]
