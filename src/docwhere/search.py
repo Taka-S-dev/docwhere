@@ -314,9 +314,9 @@ def _count(scored: list[tuple], found: dict | None) -> None:
         found.setdefault("at_least", False)
 
 
-def _one_hit_a_section(index: Index, scored: list[tuple]) -> tuple[list[tuple], dict[int, list[dict]]]:
+def _one_hit_a_section(index: Index, scored: list[tuple]) -> tuple[list[tuple], dict[int, list[tuple]]]:
     """``scored`` (best first) with each section's later-ranked parts folded into its best one:
-    the parts, and {the best part's id: the others' places}.
+    the parts, and {the best part's id: the others as (row, terms matched)}.
 
     A bookmarked PDF is indexed a page a section, so the pages of one section that repeat what
     was asked for each made a hit, and filled the list with one section while others went
@@ -336,11 +336,20 @@ def _one_hit_a_section(index: Index, scored: list[tuple]) -> tuple[list[tuple], 
             by_heading.setdefault(key, []).append(item)
             kept.append(item)
             continue
-        _, anchor = locate_snippet(row, item[2])
-        more.setdefault(best[1]["id"], []).append({"location": location_label(anchor), "chunk_id": row["id"], "anchor": anchor})
-    for places in more.values():
-        places.sort(key=lambda p: p["chunk_id"])
+        more.setdefault(best[1]["id"], []).append((row, item[2]))
     return kept, more
+
+
+def _places(parts: list[tuple] | None) -> list[dict] | None:
+    """The places of a hit's ``more_in_section`` parts, in the order they come. Found only for
+    the hits shown: for every part folded, they took half the time of a search for a common word."""
+    if not parts:
+        return None
+    places = []
+    for row, matched in sorted(parts, key=lambda p: p[0]["id"]):
+        _, anchor = locate_snippet(row, matched)
+        places.append({"location": location_label(anchor), "chunk_id": row["id"], "anchor": anchor})
+    return places
 
 
 def _hits(scored: list[tuple], newer: dict, limit: int, per_file: int, found: dict | None = None,
@@ -350,7 +359,7 @@ def _hits(scored: list[tuple], newer: dict, limit: int, per_file: int, found: di
     sections past ``per_file`` follow in rank order up to ``limit`` in all, and
     ``found["first"]`` says how many came before them."""
     scored.sort(key=lambda s: (-s[0], s[1]["path"], s[1]["id"]))
-    more: dict[int, list[dict]] = {}
+    more: dict[int, list[tuple]] = {}
     if index is not None:
         scored, more = _one_hit_a_section(index, scored)
     per_path: dict[str, int] = {}
@@ -384,7 +393,7 @@ def _hits(scored: list[tuple], newer: dict, limit: int, per_file: int, found: di
                 anchor=anchor,
                 chunk_id=row["id"],
                 elsewhere=elsewhere[0] if elsewhere else None,
-                more_in_section=more.get(row["id"]),
+                more_in_section=_places(more.get(row["id"])),
             )
         )
     return hits
