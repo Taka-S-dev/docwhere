@@ -682,3 +682,13 @@ def test_a_pattern_stopped_for_taking_too_long_is_said_in_the_search_tab(api, fo
     out = api.search({"text": "(a+)+$ -zzz", "regex": True})
     assert any("打ち切りました" in h for h in out["hints"])
     assert not any("除外" in h for h in out["hints"])  # not tried again without them: it would stop again
+
+
+def test_a_search_under_way_shows_a_turning_mark_and_the_seconds():
+    from docwhere.manage import MANAGE_JS
+
+    # beside "探しています…", where the count will be
+    assert 'meta.replaceChildren(h("span", { class: "spinner", "aria-hidden": "true" }), "探しています…", secs);' in MANAGE_JS
+    assert "`${s} 秒`" in MANAGE_JS and 'h("span", { "aria-hidden": "true" })' in MANAGE_JS  # counted, not read aloud
+    assert "clearInterval(waitClock);" in MANAGE_JS.split("const busy = (on) => {")[1][:120]  # stops with the search
+    assert ".search-meta .spinner" in manage.STYLE and "animation: turn" in manage.STYLE.split(".search-meta .spinner")[1][:200]

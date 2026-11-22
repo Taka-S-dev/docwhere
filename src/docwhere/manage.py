@@ -1525,6 +1525,11 @@ html { scrollbar-gutter: stable; }
   color: var(--muted); }
 .search-opts label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .search-meta { margin-left: auto; font-variant-numeric: tabular-nums; }
+/* a search under way: a turning mark and the seconds beside "探しています…", where the count will be,
+   so a slow search is told from one that stopped */
+.search-meta.waiting { display: inline-flex; align-items: center; gap: 8px; color: var(--blue); font-weight: 700; }
+.search-meta .spinner { flex: none; width: 16px; height: 16px; border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: turn .8s linear infinite; }
 /* the conditions used now and then, folded behind one switch that says how many are on */
 .more-opts { display: inline-flex; flex-wrap: wrap; gap: inherit; }
 .more-opts[hidden] { display: none; }
@@ -1783,7 +1788,7 @@ dialog#confirm::backdrop, dialog#settings::backdrop { background: rgba(0, 0, 0, 
 .confirm .buttons { display: flex; justify-content: flex-end; gap: 8px; }
 @media (prefers-reduced-motion: reduce) {
   /* still turning, slower: a mark that stands still cannot tell waiting from stopped */
-  #toast .spinner { animation-duration: 1.6s; }
+  #toast .spinner, .search-meta .spinner { animation-duration: 1.6s; }
   .bar > span, .disclose::before { transition: none; }
   .bar.scanning > span, .row-bar.scanning > span { animation: none; width: 100%; opacity: .5; }
   .row-bar > span { transition: none; }
@@ -2797,8 +2802,12 @@ MANAGE_JS = r"""(() => {
   };
   // shown only past a moment, so a quick search does not flash it
   let busyTimer = 0;
+  let waitClock = 0;  // counts the seconds of the search under way (see runSearch)
   const busy = (on) => {
     clearTimeout(busyTimer);
+    clearInterval(waitClock);
+    const meta = $("#search-meta");
+    if (!on) meta.classList.remove("waiting");
     const mark = (x) => {
       $("#search-bar-box").classList.toggle("busy", x);
       for (const id of ["#search-body", "#facets", "#search-note"]) $(id).classList.toggle("stale", x);
@@ -2815,8 +2824,18 @@ MANAGE_JS = r"""(() => {
     const mine = ++searchSeq;  // an answer to an older query is dropped
     const key = queryKey();
     if (!text) { busy(false); searching = false; results = null; shownFor = key; renderResults(); return; }
-    $("#search-meta").textContent = "探しています…";
     busy(true);
+    // the seconds are kept out of what is read aloud: the count's place announces every change,
+    // which would be once a second
+    const started = Date.now();
+    const secs = h("span", { "aria-hidden": "true" });
+    const meta = $("#search-meta");
+    meta.classList.add("waiting");
+    meta.replaceChildren(h("span", { class: "spinner", "aria-hidden": "true" }), "探しています…", secs);
+    waitClock = setInterval(() => {
+      const s = Math.floor((Date.now() - started) / 1000);
+      secs.textContent = s >= 1 ? `${s} 秒` : "";
+    }, 1000);
     searching = true;
     api.search({ text, scope: scopeSel.value, within: withinPath, all: switches.all.checked, name: switches.name.checked,
       regex: switches.regex.checked, variants: switches.variants.checked, facet, seq: mine })
