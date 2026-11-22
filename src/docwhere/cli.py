@@ -18,6 +18,7 @@ from docwhere.index import (
     FILE_TIMEOUT,
     Index,
     LowDisk,
+    NewerIndex,
     SyncProgress,
     SyncStats,
     default_db_path,
@@ -48,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.func(args)
-    except (FileNotFoundError, NotADirectoryError, LookupError, PermissionError, LowDisk) as e:
+    except (FileNotFoundError, NotADirectoryError, LookupError, PermissionError, LowDisk, NewerIndex) as e:
         print(f"docwhere: {e}", file=sys.stderr)
         return 2
     except sqlite3.OperationalError as e:

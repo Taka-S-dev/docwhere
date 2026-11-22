@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
-from docwhere.index import Index
+import pytest
+
+from docwhere.index import Index, NewerIndex
 from docwhere.search import search
 
 
@@ -26,3 +29,19 @@ def test_an_id_a_search_printed_never_names_another_section(tmp_path):
         assert now.chunk_id > hit.chunk_id
     finally:
         index.close()
+
+
+def test_an_index_a_newer_docwhere_wrote_is_left_as_it_is(tmp_path):
+    db = tmp_path / "index.db"
+    root = tmp_path / "docs"
+    root.mkdir()
+    index = Index(db)
+    index.sync(root)
+    index.add_excludes(root, ["old"])
+    index.db.execute("PRAGMA user_version=2")
+    index.db.commit()
+    index.close()
+    with pytest.raises(NewerIndex, match="newer docwhere"):
+        Index(db)
+    with sqlite3.connect(db) as con:  # the folders and their exclusions are still there
+        assert con.execute("SELECT excludes FROM roots").fetchone()[0] == '["old"]'

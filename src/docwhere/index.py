@@ -153,6 +153,10 @@ class LowDisk(OSError):
     """Reading stopped because the drive holding the index is almost full (``MIN_FREE_BYTES``)."""
 
 
+class NewerIndex(Exception):
+    """The index is in a format a newer docwhere wrote: left as it is, not opened."""
+
+
 class Stopped(Exception):
     """A sync was asked to stop part way (``Index.extract``'s ``should_stop``)."""
 
@@ -167,10 +171,11 @@ class Index:
         db = sqlite3.connect(self.path, timeout=30)  # wait out a concurrent sync instead of failing
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, SCHEMA_VERSION):
+            # made by a newer docwhere: deleted and made again, it took the folders, their
+            # exclusions and the wikis' settings with it, for an index the newer version can use
             db.close()
-            for suffix in ("", "-wal", "-shm"):
-                Path(f"{self.path}{suffix}").unlink(missing_ok=True)
-            db = sqlite3.connect(self.path)
+            raise NewerIndex(f"{self.path} was made by a newer docwhere (format {version}, this one reads"
+                             f" {SCHEMA_VERSION}); update docwhere, or set DOCWHERE_DB to use another index")
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=NORMAL")
