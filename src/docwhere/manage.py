@@ -538,15 +538,18 @@ class ManageApi:
                 variants = expand_variants(terms, groups)
 
             def run(words: list[str], leave_out: list[str], require_all: bool, limit: int, capped=None,
-                    per_file: int = FIRST_PER_FILE, counted: dict | None = None) -> list[dict]:
-                if not roots:
+                    per_file: int = FIRST_PER_FILE, counted: dict | None = None,
+                    within: list[Path] | None = None, exts: list[str] | None = None) -> list[dict]:
+                where = roots if within is None else within
+                if not where:
                     return []
                 try:
                     if name:
-                        hits = search_names(index, roots, words, limit=limit, exclude=leave_out, regex=regex)
+                        hits = search_names(index, where, words, exts=exts, limit=limit, exclude=leave_out, regex=regex)
                     else:
-                        hits = search(index, roots, words, require_all=require_all, limit=limit, per_file=per_file,
-                                      exclude=leave_out, regex=regex, capped=capped, found=counted, groups=groups)
+                        hits = search(index, where, words, require_all=require_all, exts=exts, limit=limit,
+                                      per_file=per_file, exclude=leave_out, regex=regex, capped=capped,
+                                      found=counted, groups=groups)
                 except PatternError as e:
                     raise ValueError(f"正規表現として読めません: {e}") from None
                 return [h.to_dict() for h in hits]
@@ -561,8 +564,19 @@ class ManageApi:
                 hit["first"] = True
             facets = self._facets(pool, roots)
             chosen = query.get("facet") if isinstance(query.get("facet"), dict) else {}
-            kept = [h for h, f in zip(pool, facets["of"]) if all(f.get(k) == v for k, v in chosen.items() if v)]
             narrowed = any(chosen.values())  # by kind, format or folder: counted from the list
+            if narrowed:
+                # searched again within the format and folders chosen: picked from the first
+                # SEARCH_POOL of every format, a format whose hits ranked below them showed none
+                within, exts = self._narrowed(roots, chosen)
+                again: dict = {"then_rest": True}
+                narrow = run(terms + variants, exclude, every, SEARCH_POOL, None, FIRST_PER_FILE, again, within, exts)
+                for hit in narrow[: again.get("first", len(narrow))]:
+                    hit["first"] = True
+                kept = [h for h, f in zip(narrow, self._facets(narrow, roots)["of"])
+                        if all(f.get(k) == v for k, v in chosen.items() if v)]
+            else:
+                kept = pool
             for n, hit in enumerate(kept, 1):
                 hit["n"] = n  # numbered as shown, so the buttons name the hit they show
             keep(terms + variants, kept)
@@ -650,6 +664,39 @@ class ManageApi:
                    "name": "\\".join(x for x in ((tops[i][1].name if len(tops) > 1 else ""), names[i, first]) if x),
                    "count": n} for (i, first), n in found.items()]
         return sorted(listed, key=lambda x: (-x["count"], x["name"].lower()))[:INTO_LISTED]
+
+    def _narrowed(self, roots: list[Path], chosen: dict) -> tuple[list[Path], list[str] | None]:
+        """The folders and formats to search again for the facets ``chosen``: a folder facet is
+        the first folder under the one searched (named, with several, after that one too), a
+        kind the folders the notes map gives it. These may hold more than the facet (the searched
+        folder itself, for its files right in it): the hits are still checked against it."""
+        exts = [chosen["ext"]] if chosen.get("ext") else None
+        within = roots
+        if chosen.get("folder"):
+            within = [folder] if (folder := self._facet_folder(chosen["folder"], roots)) else roots
+        elif chosen.get("kind"):
+            kinds = [f for f, k in self._kind_folders() if k == chosen["kind"]]
+            inside = [f for f in kinds if any(path_key(f).startswith(prefix_of(path_key(r))) for r in roots)]
+            covered = [r for r in roots if any(path_key(r).startswith(prefix_of(path_key(f))) for f in kinds)]
+            within = inside + covered or roots
+        return within, exts
+
+    @staticmethod
+    def _facet_folder(value: str, roots: list[Path]) -> Path | None:
+        """The folder a folder facet's value stands for (as ``_facets`` names it), None if none."""
+        for root in roots:
+            rest = value
+            if len(roots) > 1:
+                if value == root.name:
+                    return root
+                if not value.startswith(root.name + "\\"):
+                    continue
+                rest = value[len(root.name) + 1:]
+            elif value == root.name and not (root / value).is_dir():
+                return root
+            if (root / rest).is_dir():
+                return root / rest
+        return None
 
     def _facets(self, hits: list[dict], roots: list[Path]) -> dict:
         """For each hit its kind in the notes map, its format and its folder (the first one under

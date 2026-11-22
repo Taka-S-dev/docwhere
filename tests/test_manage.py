@@ -653,3 +653,18 @@ def test_the_hit_line_is_found_among_lines_put_together_for_reading():
     assert shown[manage._shown_at(raw, shown, "ここで鍋を出す。")][1] == "ここで鍋を出す。"
     assert manage._shown_at(raw, shown, "う") == 1  # inside the run: the line it was put into
     assert manage._shown_at(raw, shown, "もうない行") is None
+
+
+def test_a_format_narrowed_to_is_searched_again_past_the_first_hits(api, folder, monkeypatch):
+    for i in range(6):
+        (folder / f"m{i}.md").write_text("# timeout\ntimeout timeout timeout\n", encoding="utf-8")
+    (folder / "low.txt").write_text("a line that mentions timeout once\n", encoding="utf-8")
+    index = Index(api._db)
+    index.sync(folder)
+    index.close()
+    monkeypatch.setattr(manage, "SEARCH_POOL", 3)
+    assert all(Path(h["path"]).suffix == ".md" for h in api.search({"text": "timeout"})["hits"])
+    narrowed = api.search({"text": "timeout", "facet": {"ext": ".txt"}})
+    assert [Path(h["path"]).name for h in narrowed["hits"]] == ["low.txt"]
+    by_folder = api.search({"text": "timeout", "facet": {"folder": "old"}})
+    assert [Path(h["path"]).name for h in by_folder["hits"]] == ["d.md"]
