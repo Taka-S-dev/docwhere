@@ -127,8 +127,9 @@ def search(
     ``require_all``, and finding two of them is not finding two things.
 
     Each term brings at most CANDIDATES_PER_TERM sections to be ranked (REGEX_CANDIDATES for a
-    pattern); the terms that reached it are added to ``capped``, as sections past it were never
-    looked at and a better one may be among them. ``found`` is given how many sections matched
+    pattern), the best few of each file first, and as many again hold every thing asked for;
+    the terms that reached it are added to ``capped``, as sections past it were never looked at
+    and a better one may be among them. ``found`` is given how many sections matched
     and in how many files, before ``limit`` and ``per_file`` keep the first of them; with
     ``at_least`` set when a term reached its limit, so more may match than were counted."""
     if regex:
@@ -150,13 +151,12 @@ def search(
     index.db.create_function("docwhere_log1p", 1, math.log1p, deterministic=True)
     for term in terms:
         if len(term) >= 3:
-            sql = (
-                "SELECT c.id, count(*) OVER () FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid"
-                f" JOIN files f ON f.id = c.file_id WHERE chunks_fts MATCH ? AND {scope_sql} ORDER BY chunks_fts.rank LIMIT ?"
-            )
-            rows, cut = _rows(index, sql, ['"' + term.replace('"', '""') + '"', *scope_args, CANDIDATES_PER_TERM], deadline)
+            source = ("FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN files f ON f.id = c.file_id"
+                      f" WHERE chunks_fts MATCH ? AND {scope_sql}")
+            match = '"' + term.replace('"', '""') + '"'
+            rows, cut = _rows(index, *_spread("-chunks_fts.rank", [], source, [match, *scope_args], per_file), deadline)
         else:  # trigram needs 3+ characters; short terms fall back to a scan
-            rows, cut = _short_term_rows(index, term, scope_sql, scope_args, deadline)
+            rows, cut = _short_term_rows(index, term, scope_sql, scope_args, per_file, deadline)
         if cut or len(rows) >= CANDIDATES_PER_TERM:
             if capped is not None:
                 capped.append(term)
@@ -167,10 +167,21 @@ def search(
         # sections than CANDIDATES_PER_TERM weighed as rare as one in that many, and the order
         # of the hits changed with the cap
         sections_with.append(rows[0][1] if rows and len(rows[0]) > 1 else len(rows))
-    if not candidates:
-        return []
     commonest = max(sections_with)
     weights = [1.0 + RARITY * min(1.0, math.log(commonest / n) / math.log(RARITY_SPAN)) if n else 1.0 for n in sections_with]
+    if len(set(group_of)) > 1:
+        # the sections holding every thing asked for, which rank first, asked for as such: picked
+        # a term at a time, two common words each in more sections than CANDIDATES_PER_TERM kept
+        # few of the sections holding both, though an AND search shows only those
+        ids, cut = _ids(index, *_together(terms, group_of, weights, scope_sql, scope_args, per_file), deadline)
+        if cut or len(ids) >= CANDIDATES_PER_TERM:
+            if capped is not None:
+                capped.extend(t for t in terms if t not in capped)
+            if found is not None:
+                found["at_least"] = True
+        candidates.update(ids)
+    if not candidates:
+        return []
 
     rows = list(_fetch(index, candidates))
     newer = index.newer_among({r["family"] for r in rows if r["family"]}, roots)  # the versions of these files only
@@ -751,27 +762,78 @@ def _rows(index: Index, sql: str, args: list, deadline: float) -> tuple[list[tup
     return rows, False
 
 
-def _short_term_rows(index: Index, term: str, scope_sql: str, scope_args: list, deadline: float) -> tuple[list[tuple], bool]:
-    """The CANDIDATES_PER_TERM sections holding ``term`` (under three letters, which the
-    trigram index cannot find) that score_row would put first: the term in the heading, in a
-    parent heading, then most often in the text. Taken in the order the table holds them, a
-    common two-letter word kept the first sections it was found in, whatever they were, and
-    many of the best never reached the ranking. If the scan runs out of time before it can
-    sort, the sections it finds in a second more are taken as they come, rather than none.
-    Each row is (id, how many sections hold the term in all)."""
+def _spread(score: str, score_args: list, source: str, source_args: list, per_file: int) -> tuple[str, list]:
+    """SQL for the CANDIDATES_PER_TERM rows of ``source`` (FROM ... WHERE ...) to rank: the best
+    ``per_file`` of each file by ``score`` first, then the rest by score. A hit list shows a few
+    of a file and then the next file, so its last hits can be far down the order of scores;
+    taken by score alone, the candidates came from the few files with most of the term in them
+    and the hits after those were missing. Each row is (id, how many rows ``source`` has)."""
+    sql = ("SELECT id, total FROM (SELECT id, score, count(*) OVER () AS total,"
+           " row_number() OVER (PARTITION BY file_id ORDER BY score DESC, id) AS nth"
+           f" FROM (SELECT c.id AS id, c.file_id AS file_id, {score} AS score {source}))"
+           " ORDER BY nth > ?, score DESC, id LIMIT ?")
+    return sql, [*score_args, *source_args, per_file, CANDIDATES_PER_TERM]
+
+
+def _like(term: str) -> tuple[str, list]:
+    """SQL for the sections holding ``term`` in the heading, a parent heading or the text."""
     like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    low = term.lower()  # lower() in SQLite folds ASCII only, as LIKE does
-    where = (" FROM chunks c JOIN files f ON f.id = c.file_id"
-             " WHERE (c.title LIKE ? ESCAPE '\\' OR c.crumb LIKE ? ESCAPE '\\' OR c.body LIKE ? ESCAPE '\\')"
-             f" AND {scope_sql}")
-    order = (f" ORDER BY (instr(lower(c.title), ?) > 0) * {W_TITLE} + (instr(lower(c.crumb), ?) > 0) * {W_CRUMB}"
-             " + docwhere_log1p((length(c.body) - length(replace(lower(c.body), ?, ''))) / length(?)) DESC, c.id")
-    args = [like, like, like, *scope_args]
-    rows, cut = _rows(index, f"SELECT c.id, count(*) OVER (){where}{order} LIMIT ?",
-                      [*args, low, low, low, low, CANDIDATES_PER_TERM], deadline)
+    return "(c.title LIKE ? ESCAPE '\\' OR c.crumb LIKE ? ESCAPE '\\' OR c.body LIKE ? ESCAPE '\\')", [like] * 3
+
+
+def _short_term_rows(index: Index, term: str, scope_sql: str, scope_args: list, per_file: int,
+                     deadline: float) -> tuple[list[tuple], bool]:
+    """The sections holding ``term`` (under three letters, which the trigram index cannot find)
+    to rank (see _spread), by what score_row counts (_term_order). Taken in the order the table
+    holds them, a common two-letter word kept the first sections it was found in, whatever they
+    were, and many of the best never reached the ranking. If the scan runs out of time before
+    it can sort, the sections it finds in a second more are taken as they come, rather than none."""
+    like, like_args = _like(term)
+    source = f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE {like} AND {scope_sql}"
+    rows, cut = _rows(index, *_spread(*_term_order(term), source, [*like_args, *scope_args], per_file), deadline)
     if cut and not rows:
-        rows, _ = _rows(index, f"SELECT c.id{where} LIMIT ?", [*args, CANDIDATES_PER_TERM], time.monotonic() + 1.0)
+        rows, _ = _rows(index, f"SELECT c.id {source} LIMIT ?", [*like_args, *scope_args, CANDIDATES_PER_TERM],
+                        time.monotonic() + 1.0)
     return rows, cut
+
+
+def _term_order(term: str) -> tuple[str, list]:
+    """SQL scoring a section for ``term`` as score_row does, but for nearness and the file name:
+    in the heading, in a parent heading, and how often in the text. lower() in SQLite folds
+    ASCII only, as LIKE does; a term with no ASCII letter is looked for without it, which
+    spares copying every section's text."""
+    low = term.lower()
+    fold = "lower" if re.search(r"[a-z]", low) else ""
+    sql = (f"((instr({fold}(c.title), ?) > 0) * {W_TITLE} + (instr({fold}(c.crumb), ?) > 0) * {W_CRUMB}"
+           f" + docwhere_log1p((length(c.body) - length(replace({fold}(c.body), ?, ''))) / length(?)))")
+    return sql, [low] * 4
+
+
+def _together(terms: list[str], group_of: list[int], weights: list[float], scope_sql: str,
+              scope_args: list, per_file: int) -> tuple[str, list]:
+    """SQL for the sections holding a wording of every group of ``terms`` (see term_groups) to
+    rank (see _spread), by each group's best wording (_term_order) times its weight (RARITY)."""
+    groups: dict[int, list[int]] = {}
+    for i, group in enumerate(group_of):
+        groups.setdefault(group, []).append(i)
+    where, args, order, order_args = [], [], [], []
+    for members in groups.values():
+        scores = [_term_order(terms[i]) for i in members]
+        best = scores[0][0] if len(scores) == 1 else "max(" + ", ".join(sql for sql, _ in scores) + ")"
+        order.append(f"{min(weights[i] for i in members)!r} * {best}")
+        order_args += [a for _, a_list in scores for a in a_list]
+        either = []
+        for term in (terms[i] for i in members):
+            if len(term) >= 3:
+                either.append("c.id IN (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?)")
+                args.append('"' + term.replace('"', '""') + '"')
+            else:
+                like, like_args = _like(term)
+                either.append(like)
+                args += like_args
+        where.append("(" + " OR ".join(either) + ")")
+    source = f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE {' AND '.join(where)} AND {scope_sql}"
+    return _spread(" + ".join(order), order_args, source, [*args, *scope_args], per_file)
 
 
 def _fetch(index: Index, ids: set[int]):

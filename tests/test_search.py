@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from docwhere.cli import main
 from docwhere.search import search, search_names, term_groups
 
@@ -694,3 +696,27 @@ def test_a_short_term_in_many_sections_still_brings_the_one_it_heads(tmp_path, i
     capped = []
     hits = search(index, [root], ["土鍋"], capped=capped)
     assert Path(hits[0].path).name == "z.md" and capped == ["土鍋"]
+
+
+def test_an_and_search_finds_the_sections_holding_both_words_past_each_words_cap(tmp_path, index, monkeypatch):
+    root = tmp_path / "docs"
+    root.mkdir()
+    for i in range(8):
+        (root / f"a-{i}.txt").write_text("土鍋 土鍋 土鍋", encoding="utf-8")
+        (root / f"b-{i}.txt").write_text("強火 強火 強火", encoding="utf-8")
+    (root / "z.txt").write_text("土鍋を強火にかける", encoding="utf-8")  # each word once: last for either
+    index.sync(root)
+    monkeypatch.setattr("docwhere.search.CANDIDATES_PER_TERM", 5)
+    assert [Path(h.path).name for h in search(index, [root], ["土鍋", "強火"], require_all=True)] == ["z.txt"]
+
+
+@pytest.mark.parametrize("term", ["土鍋", "ステンレス鍋"])  # found by a scan, and by the full-text index
+def test_the_candidates_are_the_best_of_each_file_before_the_rest_of_one(tmp_path, index, monkeypatch, term):
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "big.md").write_text("".join(f"# 章 {i}\n{term} {term} {term}\n\n" for i in range(10)), encoding="utf-8")
+    (root / "small.txt").write_text(f"{term}で炊く", encoding="utf-8")
+    index.sync(root)
+    monkeypatch.setattr("docwhere.search.CANDIDATES_PER_TERM", 5)
+    hits = search(index, [root], [term], per_file=3)
+    assert [Path(h.path).name for h in hits] == ["big.md"] * 3 + ["small.txt"]
