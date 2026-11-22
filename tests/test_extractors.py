@@ -1,6 +1,6 @@
 import pytest
 
-from docwhere.extractors import extract
+from docwhere.extractors import extract, notes
 from docwhere.model import norm
 
 
@@ -192,6 +192,17 @@ def test_word_cell_text_is_capped_and_deep_tables_skipped(tmp_path, monkeypatch)
     row = chunk.lines[-1]
     assert "x" * 50 in row and "x" * 51 not in row  # the long cell is cut at the cap
     assert "too deep" not in row  # the fourth level of nesting is not read
+    assert notes() == [word.CELL_CUT.format(50)]  # and the cut is said, not silent
+
+
+def test_word_long_cell_is_read_whole(tmp_path):
+    from docx import Document
+
+    doc = Document()
+    doc.add_table(rows=1, cols=1).cell(0, 0).text = "a" * 2100 + " UNIQUE_TAIL"
+    doc.save(tmp_path / "t.docx")
+    assert any("UNIQUE_TAIL" in line for c in extract(tmp_path / "t.docx") for line in c.lines)
+    assert notes() == []
 
 
 def test_word_document_text_past_the_limit_is_refused(docs, monkeypatch):

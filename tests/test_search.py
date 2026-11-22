@@ -195,6 +195,9 @@ def test_a_partly_scanned_pdf_is_listed_and_old_reads_are_redone(docs, index):
     from docwhere.extractors import OUTPUT_VERSION_BY_EXT
 
     index.db.execute("UPDATE files SET version = ?", (OUTPUT_VERSION_BY_EXT[".pdf"] - 1,))
+    for ext, floor in OUTPUT_VERSION_BY_EXT.items():  # a format changed since then: as read by its change
+        if ext != ".pdf" and floor >= OUTPUT_VERSION_BY_EXT[".pdf"]:
+            index.db.execute("UPDATE files SET version = ? WHERE key LIKE ?", (floor, "%" + ext))
     assert [Path(t[1]).suffix for t in index.scan(docs).todo] == [".pdf", ".pdf"]
 
 

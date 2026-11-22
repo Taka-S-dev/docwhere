@@ -306,7 +306,7 @@ _HEADING_STYLE = re.compile(r"(?:heading|見出し)\s*(\d)", re.IGNORECASE)
 MAX_FIELD_DEPTH = 200  # fields inside fields; Word's own stay far below this
 MAX_RUBY_CODE = 2000  # characters of a field's code looked at for ruby
 MAX_SHAPE_DEPTH = 100  # groups of shapes inside groups
-MAX_CELL_CHARS = 2000  # as the .docx reader caps a cell
+MAX_CELL_CHARS = 100_000  # as the .docx reader caps a cell (word.MAX_CELL_CHARS)
 MAX_DOCUMENT_CHARS = 50_000_000
 
 
@@ -841,7 +841,13 @@ class _Table:
             size += len(part)
             if size >= MAX_CELL_CHARS:
                 break
-        self.cells.append(" ".join(kept)[:MAX_CELL_CHARS])
+        text = " ".join(kept)
+        if len(text) > MAX_CELL_CHARS:
+            from docwhere.extractors import note
+            from docwhere.extractors.word import CELL_CUT
+
+            note(CELL_CUT.format(MAX_CELL_CHARS))
+        self.cells.append(text[:MAX_CELL_CHARS])
         self.parts = []
 
 

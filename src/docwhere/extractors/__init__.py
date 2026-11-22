@@ -26,7 +26,7 @@ from docwhere.model import Chunk
 
 # Bump on every extractor change: files that could not be read are tried again, since the
 # change may let them be read.
-EXTRACTOR_VERSION = 16
+EXTRACTOR_VERSION = 17
 # The oldest version whose output is still current. Set it to EXTRACTOR_VERSION when the
 # output changes, so that every file is re-extracted.
 # 11: dashes and the wave dash are folded to one form each (model.norm), in every format
@@ -41,7 +41,9 @@ OUTPUT_VERSION = 12
 # 16: a .doc may be read without Word (extractors.msdoc), as Word reads it: a .doc Word could
 #     not read is tried again
 # .docx 13: text in tracked insertions, content controls and text boxes is read
-OUTPUT_VERSION_BY_EXT = {".pdf": 15, ".docx": 13, ".docm": 13}
+# .docx 17: a table cell is read up to 100,000 characters, not 2,000 (word.MAX_CELL_CHARS). A
+#     .doc is not read again for it: through Word that takes hours for a large folder
+OUTPUT_VERSION_BY_EXT = {".pdf": 15, ".docx": 17, ".docm": 17}
 
 # Office Open XML files are zip archives that the parsers inflate in memory. A small file can
 # declare gigabytes of content, so the declared total is checked before any parser touches it.
@@ -119,8 +121,10 @@ _notes: list[str] = []
 
 def note(text: str) -> None:
     """Say something of the file being read that its sections do not show (part of it could not
-    be read, say); kept with the file in the index."""
-    _notes.append(text)
+    be read, say); kept with the file in the index. Said once however often it is told (a cell
+    cut in every row of a table)."""
+    if text not in _notes:
+        _notes.append(text)
 
 
 def notes() -> list[str]:

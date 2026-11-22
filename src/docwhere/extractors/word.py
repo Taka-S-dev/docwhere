@@ -14,11 +14,15 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from docwhere.extractors import register
+from docwhere.extractors import note, register
 from docwhere.model import MAX_HEADER_CHARS, Chunk, SectionBuilder, table_lines
 
 _HEADING_STYLE = re.compile(r"(?:heading|見出し)\s*(\d)", re.IGNORECASE)
-MAX_CELL_CHARS = 2000  # text kept from one table cell
+# text kept from one table cell: past it the rest is cut, and the file noted as partly read.
+# Merged cells repeating a cell's text are cached per cell and charged to _Budget, so the cap
+# is only a backstop
+MAX_CELL_CHARS = 100_000
+CELL_CUT = "a table cell is longer than {} characters: the rest of it was not read"
 MAX_TABLE_DEPTH = 3  # tables nested deeper than this are not read
 MAX_DOCUMENT_CHARS = 50_000_000  # past this the file is treated as unreadable, like a zip bomb
 TEXT_BOX = "〔テキストボックス〕"
@@ -164,8 +168,12 @@ def _cell_text(cell, depth: int, texts: dict, budget: _Budget) -> str:
         size += len(text)
         if size >= MAX_CELL_CHARS:
             break
-    texts[cell._tc] = " ".join(parts)[:MAX_CELL_CHARS]
-    return texts[cell._tc]
+    text = " ".join(parts)
+    if len(text) > MAX_CELL_CHARS:
+        note(CELL_CUT.format(MAX_CELL_CHARS))
+        text = text[:MAX_CELL_CHARS]
+    texts[cell._tc] = text
+    return text
 
 
 def _ppr_chain(p) -> Iterator:
