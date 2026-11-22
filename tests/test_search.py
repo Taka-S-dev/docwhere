@@ -735,3 +735,11 @@ def test_a_module_in_the_folder_searched_from_is_not_run(tmp_path, index, monkey
     monkeypatch.chdir(shared)
     assert [h.terms for h in search(index, [root], [r"E\d+"], regex=True)] == [["E1001"]]
     assert not (shared / "docwhere" / "ran").exists()
+
+
+def test_search_json_is_printed_without_spaces(docs, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("DOCWHERE_DB", str(tmp_path / "idx" / "index.db"))
+    main(["search", "config", "--in", str(docs), "--json"])
+    text = capsys.readouterr().out
+    assert text.count("\n") == 1 and '": ' not in text  # an agent reads every character of it
+    assert json.loads(text)["hits"]

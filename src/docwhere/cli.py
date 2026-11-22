@@ -425,7 +425,8 @@ def cmd_search(args) -> int:
         if once is not None:
             # dropped_after: when the folders leave the index; kept: folders indexed before, not dropped
             out["once"] = {"dropped_after": _when(once["until"]), "folders": once["folders"], "kept": once["kept"]}
-        print(json.dumps(out, ensure_ascii=False, indent=1))
+        # no indent and no spaces: an agent reads every character of it, a person pipes it to a viewer
+        print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
         return 0
 
     if not hits:
@@ -946,7 +947,7 @@ def cmd_status(args) -> int:
     times = index.read_times()
     if args.json:
         print(json.dumps({"db": str(index.path), "roots": roots, "errors": errors, "background": reading,
-                          "read_times": times}, ensure_ascii=False, indent=1))
+                          "read_times": times}, ensure_ascii=False, separators=(",", ":")))
         return 0
     print(f"index: {index.path}")
     if reader is not None:

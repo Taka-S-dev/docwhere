@@ -216,7 +216,7 @@ def cmd_wiki_search(args) -> int:
     if args.json:
         print(json.dumps({"terms": args.terms, "hits": [h.to_dict() for h in found],
                           "next": "docwhere wiki show N prints the hit's sections; docwhere wiki open N opens the page"},
-                         ensure_ascii=False, indent=1))
+                         ensure_ascii=False, separators=(",", ":")))  # compact, as the local search's
         return 0
     if not found:
         print("no hits")
