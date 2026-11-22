@@ -265,15 +265,17 @@ def cmd_search(args) -> int:
             print(f"docwhere: {e}", file=sys.stderr)
             return 2
     index = Index(args.db)
+    # dropped before the folders to search are listed: listed first, a folder past its time was
+    # searched without --once and so kept for good, the opposite of what --once asked
+    expired = background.expire(index)
+    if expired:
+        print(f"dropped from the index (searched with --once a day ago): {', '.join(expired)}", file=sys.stderr)
     # Without --in the folders already in the index are searched, not the folder the command is
     # typed in: that one would be read and kept in the index for good, whatever it is.
     roots = args.roots or [Path(p) for p in index.root_paths()
                            if index.enclosing(path_key(p)) is None and Path(p).is_dir()]
     if not roots:
         raise LookupError("no folder to search: nothing is indexed yet, so name one with --in DIR")
-    expired = background.expire(index)
-    if expired:
-        print(f"dropped from the index (searched with --once a day ago): {', '.join(expired)}", file=sys.stderr)
     once = None
     if args.once and not args.no_update:
         # only what this index did not keep already: a folder indexed for good stays so

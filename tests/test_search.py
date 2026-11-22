@@ -596,3 +596,29 @@ def test_a_word_after_not_is_looked_for_below_the_folder_searched_only(tmp_path,
     assert [Path(h.path).parent.name for h in search(index, [root], ["timeout"], exclude=["old"])] == ["docs"]
     names = search(index, [root], [r"timeout \d+"], exclude=["old"], regex=True)
     assert [Path(h.path).parent.name for h in names] == ["docs"]
+
+
+def test_a_search_drops_a_folder_past_its_once_before_choosing_the_folders(tmp_path, capsys, monkeypatch):
+    from docwhere.index import Index
+
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "hello.txt").write_text("hello", encoding="utf-8")
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    (kept / "other.txt").write_text("hello", encoding="utf-8")
+    db = tmp_path / "db" / "index.db"
+    index = Index(db)
+    index.sync(root)
+    index.sync(kept)
+    index.mark_once(root, 1.0)  # its day is over
+    index.db.commit()
+    index.close()
+    monkeypatch.setenv("DOCWHERE_DB", str(db))
+    assert main(["search", "hello", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [Path(h["path"]).name for h in out["hits"]] == ["other.txt"]
+    index = Index(db)
+    assert index.lifetime(root) is None  # dropped, not kept for good by the search
+    index.close()
+
