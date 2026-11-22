@@ -699,3 +699,11 @@ def test_the_folder_and_map_tabs_say_what_they_are():
     assert "元のファイルは変更しません" in manage.BODY.split('id="panel-map"')[0]
     assert "任意です。書かなくても、フォルダのタブにあるフォルダはすべて検索できます。" in manage.BODY.split('id="panel-map"')[1]
 
+
+def test_a_search_says_when_the_folders_searched_were_found_unchanged():
+    from docwhere.manage import MANAGE_JS
+
+    pending = MANAGE_JS.split("const pendingIn = ")[1].split("let searchAfterUpdate")[0]
+    assert "if (c.result.gone) sure = false;" in pending  # a deleted file may still be a hit
+    assert "checkedAt: any && sure ? checkedAt / 1000 : null" in pending  # every folder searched was checked
+    assert "変更なし（" in MANAGE_JS and "!pending.n && pending.checkedAt && !searchAfterUpdate && !readerOf()" in MANAGE_JS

@@ -1527,6 +1527,7 @@ html { scrollbar-gutter: stable; }
   color: var(--muted); }
 .search-opts label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .search-meta { margin-left: auto; font-variant-numeric: tabular-nums; }
+.search-meta .fresh { color: var(--muted); }
 /* a search under way: a turning mark and the seconds beside "探しています…", where the count will be,
    so a slow search is told from one that stopped */
 .search-meta.waiting { display: inline-flex; align-items: center; gap: 8px; color: var(--blue); font-weight: 700; }
@@ -2897,15 +2898,22 @@ MANAGE_JS = r"""(() => {
     .catch(failed("コピーできませんでした"));
   const pendingIn = (roots) => {
     // changes the folder tab found in the searched folders, not read yet: the answer may lie there
-    let n = 0;
+    // with when the oldest of their checks was made, when every one of them was checked and none
+    // lost a file (``sure``): the hits are then of the files as they are, as of that time
+    let n = 0, checkedAt = Infinity, sure = true, any = false;
     const folders = [];
     for (const root of data ? data.roots.filter((r) => !r.parent) : []) {
       const inScope = roots.some((p) => { const k = keyOf(p), r = keyOf(root.path); return k === r || within(k, r) || within(r, k); });
+      if (!inScope) continue;
+      any = true;
       const c = checks.get(keyOf(root.path));
-      const changes = inScope && c && c.state === "done" && c.result.exists ? c.result.new + c.result.changed : 0;
+      if (!(c && c.state === "done" && c.result.exists)) { sure = false; continue; }
+      checkedAt = Math.min(checkedAt, c.at);
+      if (c.result.gone) sure = false;  // deleted files may still be among the hits: not "unchanged"
+      const changes = c.result.new + c.result.changed;
       if (changes) { n += changes; folders.push(root.path); }
     }
-    return { n, folders };
+    return { n, folders, checkedAt: any && sure ? checkedAt / 1000 : null };
   };
   let searchAfterUpdate = false;  // the search to run again once the folders asked for are read
 
@@ -3263,6 +3271,11 @@ MANAGE_JS = r"""(() => {
     const notes = [];
     if (results.variants && results.variants.length) notes.push(`言い換えも探しました: ${results.variants.join("、")}`);
     const pending = pendingIn(results.roots || []);
+    // nothing changed since the folders searched were checked: said beside the count, quietly
+    if (results.total && !pending.n && pending.checkedAt && !searchAfterUpdate && !readerOf()) {
+      const when = ago(pending.checkedAt, Date.now() / 1000);
+      $("#search-meta").append(h("span", { class: "fresh", text: `　変更なし（${when === "たった今" ? "たった今" : `${when}に`}確認）` }));
+    }
     if (pending.n && !searchAfterUpdate) {
       notes.push(h("span", {}, `探した範囲に、まだ読み込んでいない変更が ${fmt(pending.n)} 件あります。`,
         h("button", { type: "button", class: "link", text: "更新して探し直す",
