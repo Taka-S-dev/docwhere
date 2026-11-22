@@ -72,6 +72,10 @@ CREATE TABLE IF NOT EXISTS chunks(
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     title TEXT NOT NULL, crumb TEXT NOT NULL, body TEXT NOT NULL, anchors TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_file ON chunks(file_id);
+-- the highest chunk id ever handed out: SQLite gives a new row the highest id in the table + 1,
+-- so the sections of a file read again (or of another file) took the ids a search had just
+-- printed, and show --id then showed another file's section as the hit
+CREATE TABLE IF NOT EXISTS counters(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS queue(
     key TEXT PRIMARY KEY, path TEXT NOT NULL, requested_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS reader(
@@ -543,10 +547,23 @@ class Index:
                 (key, str(path), mtime, size, EXTRACTOR_VERSION, error, read_ms, digest, note, pictures,
                  family(str(path))[0]),
             ).lastrowid
+        first = self._new_chunk_ids(len(chunks))
         self.db.executemany(
-            "INSERT INTO chunks(file_id, title, crumb, body, anchors) VALUES (?, ?, ?, ?, ?)",
-            [(file_id, c.title, c.crumb, "\n".join(c.lines), _pack_anchors(c.anchors)) for c in chunks],
+            "INSERT INTO chunks(id, file_id, title, crumb, body, anchors) VALUES (?, ?, ?, ?, ?, ?)",
+            [(first + i, file_id, c.title, c.crumb, "\n".join(c.lines), _pack_anchors(c.anchors))
+             for i, c in enumerate(chunks)],
         )
+
+    def _new_chunk_ids(self, n: int) -> int:
+        """The first of ``n`` chunk ids never used before (see the counters table): an id a
+        search printed names that section until the file is read again, then no section at all."""
+        row = self.db.execute("SELECT value FROM counters WHERE name = 'chunk_id'").fetchone()
+        top = self.db.execute("SELECT coalesce(max(id), 0) FROM chunks").fetchone()[0]
+        last = max(row[0] if row else 0, top)
+        if n:
+            self.db.execute("INSERT INTO counters(name, value) VALUES ('chunk_id', ?)"
+                            " ON CONFLICT(name) DO UPDATE SET value = excluded.value", (last + n,))
+        return last + 1
 
     def _touch(self, key: str, path: Path, mtime: int, seconds: float) -> None:
         """Only the file's date changed: record the new date, keep its sections (or its error)."""
