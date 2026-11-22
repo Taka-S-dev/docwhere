@@ -40,8 +40,10 @@ def sheet_chunks(ws) -> list[Chunk]:
     lines: list[str] = []
     anchors: list[dict] = []
 
-    def emit() -> None:
-        if any(not a.get("header") for a in anchors):
+    def emit(last: bool = False) -> None:
+        # a chunk of the header alone repeats what the one before it holds; but a sheet whose
+        # only row looks like a header ("項目 | 値" of strings) is that row, and was left unread
+        if any(not a.get("header") for a in anchors) or (last and not chunks and lines):
             chunks.append(Chunk(ws.title, ws.title, lines[:], anchors[:]))
 
     for row in ws.iter_rows():
@@ -69,5 +71,5 @@ def sheet_chunks(ws) -> list[Chunk]:
         if len(lines) >= ROWS_PER_CHUNK:
             emit()
             lines, anchors = ([header[0]], [header[1]]) if header else ([], [])
-    emit()
+    emit(last=True)
     return chunks

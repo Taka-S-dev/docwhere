@@ -418,3 +418,13 @@ def test_the_pictures_whose_words_are_not_read_are_counted_page_by_page(tmp_path
     assert pictures() == {3: (1, 0.18)}
     extract(_plain(tmp_path))
     assert pictures() == {}  # what was counted in one file is not carried to the next
+
+
+def test_a_sheet_whose_only_row_looks_like_a_header_is_read(tmp_path):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    wb.active.append(["alpha", "bravo"])
+    wb.save(tmp_path / "one.xlsx")
+    [chunk] = extract(tmp_path / "one.xlsx")
+    assert "alpha" in chunk.lines[0] and "bravo" in chunk.lines[0]
