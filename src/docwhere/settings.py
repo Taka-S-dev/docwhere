@@ -27,9 +27,12 @@ def load_settings(db: Path) -> dict:
     if not private(db.parent):
         return {}
     try:
-        return json.loads(settings_path(db).read_text(encoding="utf-8"))
+        loaded = json.loads(settings_path(db).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    # a file holding a list or a number (edited by hand) left every command that reads a setting
+    # failing on .get(); save_settings refuses to write over it, so the user's file is kept
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def save_settings(db: Path, **changes) -> None:

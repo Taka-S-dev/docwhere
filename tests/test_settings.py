@@ -65,3 +65,12 @@ def test_a_save_leaves_no_temporary_file_behind(tmp_path):
     save_settings(db, zoom={"mode": "fit"})
     assert load_settings(db) == {"title": "手順書", "zoom": {"mode": "fit"}}
     assert not list(tmp_path.glob("settings*.tmp"))
+
+
+def test_a_file_of_another_shape_reads_as_no_settings_and_is_kept(tmp_path):
+    db = tmp_path / "index.db"
+    settings_path(db).write_text("[]", encoding="utf-8")
+    assert load_settings(db) == {}
+    with pytest.raises(TypeError):
+        save_settings(db, title="x")
+    assert settings_path(db).read_text(encoding="utf-8") == "[]"
