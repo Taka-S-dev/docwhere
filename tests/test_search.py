@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 from docwhere.cli import main
-from docwhere.search import search, term_groups
+from docwhere.search import search, search_names, term_groups
 
 
 def test_sync_skips_lock_files_and_is_incremental(docs, index):
@@ -644,3 +644,40 @@ def test_an_indexed_folder_that_cannot_be_reached_is_said_not_searched(tmp_path,
     monkeypatch.setenv("DOCWHERE_DB", str(db))
     assert main(["search", "hello", "--json"]) == 0
     assert f"not searched, not reachable now: {gone}" in capsys.readouterr().err
+
+
+def test_a_pattern_that_never_finishes_on_a_section_is_stopped_and_said(tmp_path, index, monkeypatch):
+    import time
+
+    import docwhere.search as search_module
+
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "plain.txt").write_text("鍋に水を張る", encoding="utf-8")
+    (root / "long.txt").write_text("a" * 60 + "!", encoding="utf-8")  # (a+)+$ backtracks for ages here
+    index.sync(root)
+    monkeypatch.setattr(search_module, "SCAN_SECONDS", 1.0)
+    monkeypatch.setattr(search_module, "REGEX_GRACE", 0.5)
+    found: dict = {}
+    started = time.monotonic()
+    assert search(index, [root], [r"(a+)+$"], regex=True, found=found) == []
+    assert time.monotonic() - started < 10  # not the hours re would take
+    assert found["stuck"] is True and found["at_least"] is True
+    # the same for a file name
+    (root / ("a" * 60 + ".txt")).write_text("x", encoding="utf-8")
+    index.sync(root)
+    started = time.monotonic()
+    search_names(index, [root], [r"(a+)+$"], regex=True)
+    assert time.monotonic() - started < 10
+
+
+def test_a_pattern_is_matched_as_before_in_its_own_process(tmp_path, index):
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "codes.txt").write_text("# E1001 と E2002\nE1001 が出たら E3003 を見る\n", encoding="utf-8")
+    index.sync(root)
+    found: dict = {}
+    [hit] = search(index, [root], [r"E\d{4}"], regex=True, found=found)
+    assert hit.terms == ["E1001", "E2002", "E3003"] and "stuck" not in found
+    assert search(index, [root], [r"E1\d+", r"E9\d+"], regex=True, require_all=True) == []
+    assert [h.title for h in search_names(index, [root], [r"^co.es"], regex=True)] == ["codes.txt"]

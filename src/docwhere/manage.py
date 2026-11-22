@@ -581,9 +581,13 @@ class ManageApi:
                 hit["n"] = n  # numbered as shown, so the buttons name the hit they show
             keep(terms + variants, kept)
             hints = []
-            if not pool and exclude and run(terms + variants, [], every, 1):
+            stuck = counted.get("stuck") or narrowed and again.get("stuck")
+            if stuck:  # and not searched again below without the exclusions: it would stop the same way
+                hints.append("正規表現の照合に時間がかかりすぎたため、途中で打ち切りました。(a+)+ のように"
+                             "繰り返しの中に繰り返しがある書き方は、何時間もかかることがあります。書き方を変えてください")
+            if not pool and not stuck and exclude and run(terms + variants, [], every, 1):
                 hints.append(f"除外（{'、'.join(exclude)}）を外すと見つかります")
-            if not pool and every and len(terms) > 1 and run(terms, exclude, False, 1):
+            if not pool and not stuck and every and len(terms) > 1 and run(terms, exclude, False, 1):
                 hints.append("「すべての語を含む」を外すと見つかります")
             if capped:
                 hints.append(f"{'、'.join(capped)} は当たる節が多すぎるか、調べるのに時間がかかりすぎるため、一部だけを調べました。"

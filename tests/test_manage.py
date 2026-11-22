@@ -668,3 +668,17 @@ def test_a_format_narrowed_to_is_searched_again_past_the_first_hits(api, folder,
     assert [Path(h["path"]).name for h in narrowed["hits"]] == ["low.txt"]
     by_folder = api.search({"text": "timeout", "facet": {"folder": "old"}})
     assert [Path(h["path"]).name for h in by_folder["hits"]] == ["d.md"]
+
+
+def test_a_pattern_stopped_for_taking_too_long_is_said_in_the_search_tab(api, folder, monkeypatch):
+    import docwhere.search as search_module
+
+    (folder / "long.md").write_text("a" * 60 + "!\n", encoding="utf-8")
+    index = Index(api._db)
+    index.sync(folder)
+    index.close()
+    monkeypatch.setattr(search_module, "SCAN_SECONDS", 1.0)
+    monkeypatch.setattr(search_module, "REGEX_GRACE", 0.5)
+    out = api.search({"text": "(a+)+$ -zzz", "regex": True})
+    assert any("打ち切りました" in h for h in out["hints"])
+    assert not any("除外" in h for h in out["hints"])  # not tried again without them: it would stop again

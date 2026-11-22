@@ -459,6 +459,9 @@ def cmd_search(args) -> int:
     if capped:
         print(f"\n{', '.join(capped)}: found in too many sections to look at them all, or in too long a scan, so a better one may be missing;"
               " add a term with --all, --not or a narrower --in", file=sys.stderr)
+    if matched.get("stuck"):
+        print("\nthe pattern took too long on one section and was stopped, so the sections after it were not looked at;"
+              " a repeat inside a repeat, such as (a+)+, can take hours: write it without one", file=sys.stderr)
     if unreadable:
         print(f"\n{len(unreadable)} file(s) here could not be searched; see: docwhere status --errors", file=sys.stderr)
     for folder in (p for u in updates for p in u.unlisted):

@@ -184,7 +184,8 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
    - `line` — the hit line whole (the snippet is cut around the term): copy a `--quote` from
      here or from `show`, never from the cut snippet.
    - `matched` — how many sections and files matched in all (with `at_least`, more did: a term
-     was in too many sections to count them all). The hits are only the first of them: ten at
+     was in too many sections to count them all; with `stuck`, a `--regex` pattern took too long
+     on one section and was stopped: write it without a repeat inside a repeat, such as `(a+)+`). The hits are only the first of them: ten at
      most, three of a file. More matched than listed means there is more to read
      past them (see "Reading on" below).
 

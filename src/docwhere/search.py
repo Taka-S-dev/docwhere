@@ -18,6 +18,8 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -32,6 +34,9 @@ CANDIDATES_PER_TERM = 3000
 # says the rest was not looked at, rather than keep the window or the agent waiting minutes
 SCAN_SECONDS = 5.0
 REGEX_CANDIDATES = 20000  # a pattern is asked for every match, not the best few
+# seconds past SCAN_SECONDS a pattern may take on one section before its process is ended
+# (see match_apart): the matching stops between sections at SCAN_SECONDS on its own
+REGEX_GRACE = 1.0
 MAX_SHOWN_MATCHES = 5  # distinct strings a pattern matched, kept per hit for highlighting
 SNIPPET_BEFORE = 40
 SNIPPET_AFTER = 80
@@ -535,30 +540,72 @@ def _search_regex(index, roots, patterns, require_all, exts, limit, per_file, ex
         candidates.update(ids)
     if not candidates:
         return []
+    matches, ended = match_apart(compiled, deadline - time.monotonic(), db=index.path, ids=sorted(candidates))
+    _say_ended(ended, compiled, capped, found)
     scored = []
-    for n, row in enumerate(_fetch(index, candidates)):
-        if n % 500 == 0 and time.monotonic() > deadline:  # the rest is not looked at, and that is said
-            if capped is not None and not capped:
-                capped.extend(p.pattern for p in compiled)
-            if found is not None:
-                found["at_least"] = True
-            break
+    for row in _fetch(index, set(matches)):
         if _excluded(row, unwanted, roots):
             continue
-        text = "\n".join((row["title"], row["crumb"], row["body"]))
-        matches = [[m.group(0) for m in p.finditer(text)] for p in compiled]
-        if not any(matches) or (require_all and not all(matches)):
+        per_pattern, in_title = matches[row["id"]]
+        if require_all and not all(count for count, _ in per_pattern):
             continue
-        strings = [m for ms in matches for m in ms]
-        matched = list(dict.fromkeys(s for s in strings if s))[:MAX_SHOWN_MATCHES]
+        matched = list(dict.fromkeys(s for _, shown in per_pattern for s in shown))[:MAX_SHOWN_MATCHES]
         if not matched:
             continue
-        score = math.log1p(len(strings)) + W_TITLE * any(p.search(row["title"]) for p in compiled)
+        score = math.log1p(sum(count for count, _ in per_pattern)) + W_TITLE * in_title
         scored.append((score, row, matched))
     newer = index.newer_among({s[1]["family"] for s in scored if s[1]["family"]}, roots)
     scored = [(score * SUPERSEDED_FACTOR if row["path"] in newer else score, row, m) for score, row, m in scored]
     _count(scored, found)
     return _hits(scored, newer, limit, per_file, found, index)
+
+
+def match_apart(compiled: list[re.Pattern], seconds: float, *, db: Path | None = None,
+                ids: list[int] = (), texts: list[str] = ()) -> tuple[dict, str]:
+    """The sections ``ids`` of the index ``db`` (or the ``texts``, keyed by position) that a
+    pattern matches, matched in a process of its own (docwhere.regexjob): {key: ([[count, first
+    strings], per pattern], whether a pattern matches the heading)}, and how it ended: "all",
+    "deadline" (``seconds`` ran out between two sections) or "stuck" (one section took past
+    them by REGEX_GRACE, and the process was ended: re cannot be stopped from outside)."""
+    job: dict = {"patterns": [p.pattern for p in compiled], "seconds": max(0.0, seconds)}
+    job.update({"db": str(db), "ids": list(ids)} if db is not None else {"texts": list(texts)})
+    proc = subprocess.Popen(  # -P: not a module of the folder the search was typed in
+        [sys.executable, "-P", "-m", "docwhere.regexjob"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    stuck = False
+    try:
+        out, err = proc.communicate(json.dumps(job).encode("ascii"), timeout=job["seconds"] + REGEX_GRACE)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()  # what it wrote before it was ended
+        stuck = True
+    found, ended = {}, "stuck"
+    for line in out.decode("ascii", "replace").splitlines():
+        try:
+            key, *rest = json.loads(line)
+        except ValueError:
+            continue  # the line it was writing when it was ended
+        if key == "end":
+            ended = rest[0]
+        else:
+            found[key] = tuple(rest)
+    if not stuck and ended == "stuck":
+        raise RuntimeError(f"matching the patterns failed: {err.decode(errors='replace').strip()[-500:]}")
+    return found, ended
+
+
+def _say_ended(ended: str, compiled: list[re.Pattern], capped: list[str] | None, found: dict | None) -> None:
+    """Say that not every section was looked at: past the time (``capped``, as for a term in
+    too many sections), or because a pattern took too long on one (``found["stuck"]``)."""
+    if ended == "all":
+        return
+    if found is not None:
+        found["at_least"] = True
+        if ended == "stuck":
+            found["stuck"] = True
+    if ended == "deadline" and capped is not None and not capped:
+        capped.extend(p.pattern for p in compiled)
 
 
 def search_names(
@@ -588,18 +635,18 @@ def search_names(
     known = {path_key(Path(r["path"])) for r in rows}
     rows += [{"path": str(p), "mtime_ns": m, "error": None, "first": None, "unread": True}
              for p, m in unread if path_key(Path(p)) not in known]
+    rows = [r for r in rows if not any(w in _below(r["path"], roots).lower() for w in unwanted)]
+    if compiled:
+        # a file name can be long enough for a pattern like (a+)+$ to take hours, as a section can
+        by_name, _ = match_apart(compiled, SCAN_SECONDS, texts=[os.path.basename(norm(r["path"])) for r in rows])
+        rows = [{**r, "matches": by_name[n][0]} for n, r in enumerate(rows) if n in by_name]
     scored = []
     for r in rows:
         path = norm(r["path"])
         name = os.path.basename(path)
         folded_path, folded_name = path.lower(), name.lower()
-        if any(w in _below(r["path"], roots).lower() for w in unwanted):
-            continue
         if compiled:
-            found = [m.group(0) for p in compiled for m in p.finditer(name)]
-            if not any(found):
-                continue
-            matched = list(dict.fromkeys(m for m in found if m))[:MAX_SHOWN_MATCHES] or [name]
+            matched = list(dict.fromkeys(s for _, shown in r["matches"] for s in shown))[:MAX_SHOWN_MATCHES] or [name]
             score = 1.0
         else:
             if not all(w in folded_path for w in words):
