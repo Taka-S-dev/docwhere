@@ -243,7 +243,9 @@ def _spawn(db_path: Path) -> None:
 
 def spawn_detached(arguments: list[str]) -> None:
     """Start ``docwhere <arguments>`` as a process of its own that outlives the caller."""
-    command = [sys.executable, "-m", "docwhere", *arguments]
+    # -P: no module is taken from the folder this was started in, a folder of documents that
+    # may be shared: a docwhere or json.py put there would run in place of the real one
+    command = [sys.executable, "-P", "-m", "docwhere", *arguments]
     options: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if os.name == "nt":
         # No window, its own process group (a Ctrl+C in the search's console does not reach it),

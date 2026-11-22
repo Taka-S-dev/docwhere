@@ -435,7 +435,7 @@ def show(db: Path, page: Path) -> bool:
         return True
     flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     subprocess.Popen(
-        [sys.executable, "-m", "docwhere", "--db", str(db), "window", str(page)],
+        [sys.executable, "-P", "-m", "docwhere", "--db", str(db), "window", str(page)],  # -P: see spawn_detached
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         creationflags=flags, close_fds=True,
     )

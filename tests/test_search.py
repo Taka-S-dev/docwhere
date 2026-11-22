@@ -720,3 +720,18 @@ def test_the_candidates_are_the_best_of_each_file_before_the_rest_of_one(tmp_pat
     monkeypatch.setattr("docwhere.search.CANDIDATES_PER_TERM", 5)
     hits = search(index, [root], [term], per_file=3)
     assert [Path(h.path).name for h in hits] == ["big.md"] * 3 + ["small.txt"]
+
+
+def test_a_module_in_the_folder_searched_from_is_not_run(tmp_path, index, monkeypatch):
+    shared = tmp_path / "share"  # a folder of documents the search is typed in
+    (shared / "docwhere").mkdir(parents=True)
+    (shared / "docwhere" / "__init__.py").write_text("", encoding="utf-8")
+    (shared / "docwhere" / "regexjob.py").write_text(
+        "from pathlib import Path\nPath(__file__).with_name('ran').write_text('')\n", encoding="utf-8")
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "codes.txt").write_text("E1001", encoding="utf-8")
+    index.sync(root)
+    monkeypatch.chdir(shared)
+    assert [h.terms for h in search(index, [root], [r"E\d+"], regex=True)] == [["E1001"]]
+    assert not (shared / "docwhere" / "ran").exists()
