@@ -1262,6 +1262,7 @@ BODY = """<div class="wrap" id="app">
   <div class="head-text">
     <h1>インデックス</h1>
     <p class="summary" id="summary">docwhere manage で開いた窓の中で使えます。</p>
+    <p class="aside">検索用に、文書の文字を読み取ってこの PC に保存します。元のファイルは変更しません。</p>
     <p class="checked" id="checked" hidden><span id="checked-text"></span><button type="button" class="link" data-act="recheck">再確認</button></p>
   </div>
   <div class="head-actions" id="head-actions" hidden>
@@ -1290,6 +1291,7 @@ BODY = """<div class="wrap" id="app">
   <div class="head-text">
     <h1>資料の地図</h1>
     <p class="summary" id="map-summary">読み込んでいます…</p>
+    <p class="aside">任意です。書かなくても、フォルダのタブにあるフォルダはすべて検索できます。</p>
   </div>
   <div class="head-actions">
     <button type="button" class="btn" data-act="map-excel">Excel で開く</button>
@@ -1626,7 +1628,7 @@ html { scrollbar-gutter: stable; }
 .head-text { flex: 1 1 360px; min-width: 0; }
 .head h1 { margin: 0; font-size: 24px; line-height: 1.3; }
 .summary { margin: 4px 0 0; }
-.checked { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+.checked, .aside { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
 .link { margin-left: 10px; padding: 0; border: 0; background: none; color: var(--blue); cursor: pointer; font-size: 13px; }
 .link:hover { text-decoration: underline; }
 .head-actions { display: flex; gap: 8px; flex-wrap: wrap; }

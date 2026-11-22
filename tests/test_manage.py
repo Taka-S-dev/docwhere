@@ -692,3 +692,10 @@ def test_a_search_under_way_shows_a_turning_mark_and_the_seconds():
     assert "`${s} 秒`" in MANAGE_JS and 'h("span", { "aria-hidden": "true" })' in MANAGE_JS  # counted, not read aloud
     assert "clearInterval(waitClock);" in MANAGE_JS.split("const busy = (on) => {")[1][:120]  # stops with the search
     assert ".search-meta .spinner" in manage.STYLE and "animation: turn" in manage.STYLE.split(".search-meta .spinner")[1][:200]
+
+
+def test_the_folder_and_map_tabs_say_what_they_are():
+    # what the index is, for one who fears for the files; and that the map is not needed to search
+    assert "元のファイルは変更しません" in manage.BODY.split('id="panel-map"')[0]
+    assert "任意です。書かなくても、フォルダのタブにあるフォルダはすべて検索できます。" in manage.BODY.split('id="panel-map"')[1]
+
