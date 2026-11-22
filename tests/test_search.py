@@ -622,3 +622,22 @@ def test_a_search_drops_a_folder_past_its_once_before_choosing_the_folders(tmp_p
     assert index.lifetime(root) is None  # dropped, not kept for good by the search
     index.close()
 
+
+def test_an_indexed_folder_that_cannot_be_reached_is_said_not_searched(tmp_path, capsys, monkeypatch):
+    import shutil
+
+    from docwhere.index import Index
+
+    gone, here = tmp_path / "share", tmp_path / "docs"
+    for folder in (gone, here):
+        folder.mkdir()
+        (folder / "a.txt").write_text("hello", encoding="utf-8")
+    db = tmp_path / "db" / "index.db"
+    index = Index(db)
+    index.sync(gone)
+    index.sync(here)
+    index.close()
+    shutil.rmtree(gone)  # a share not connected now
+    monkeypatch.setenv("DOCWHERE_DB", str(db))
+    assert main(["search", "hello", "--json"]) == 0
+    assert f"not searched, not reachable now: {gone}" in capsys.readouterr().err

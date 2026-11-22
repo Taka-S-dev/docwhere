@@ -272,8 +272,15 @@ def cmd_search(args) -> int:
         print(f"dropped from the index (searched with --once a day ago): {', '.join(expired)}", file=sys.stderr)
     # Without --in the folders already in the index are searched, not the folder the command is
     # typed in: that one would be read and kept in the index for good, whatever it is.
-    roots = args.roots or [Path(p) for p in index.root_paths()
-                           if index.enclosing(path_key(p)) is None and Path(p).is_dir()]
+    roots = args.roots
+    if not roots:
+        indexed = [Path(p) for p in index.root_paths() if index.enclosing(path_key(p)) is None]
+        roots = [p for p in indexed if p.is_dir()]
+        for p in indexed:
+            if not p.is_dir():  # a share not connected now: said, not passed over as if searched
+                print(f"not searched, not reachable now: {p}", file=sys.stderr)
+        if not roots and indexed:
+            raise LookupError("no folder to search: none of the indexed folders can be reached now")
     if not roots:
         raise LookupError("no folder to search: nothing is indexed yet, so name one with --in DIR")
     once = None
