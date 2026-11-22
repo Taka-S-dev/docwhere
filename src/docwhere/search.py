@@ -132,8 +132,10 @@ def search(
     terms = list(dict.fromkeys(t for t in map(norm, [*terms, *needed]) if t))
     if not terms:
         return []
-    scope_sql, scope_args = _scope(roots, exts)
     unwanted = _folded(exclude)
+    scope_sql, scope_args = _scope(roots, exts)
+    not_sql, not_args = _unwanted_sql(roots, unwanted)
+    scope_sql, scope_args = scope_sql + not_sql, scope_args + not_args
     group_of = term_groups(terms, groups)
     required = set(group_of) if require_all else {group_of[terms.index(t)] for t in needed}
 
@@ -173,7 +175,7 @@ def search(
     folded = [t.lower() for t in terms]
     scored, partly = [], []
     for row in rows:
-        if _excluded(row, unwanted):
+        if _excluded(row, unwanted, roots):
             continue
         score, matched = score_row(row, folded, weights, group_of)
         if not matched:
@@ -404,12 +406,49 @@ def _folded(words) -> list[str]:
     return [w.lower() for w in (norm(x) for x in words) if w]
 
 
-def _excluded(row, unwanted: list[str]) -> bool:
-    """Whether the section, or the path of its file, contains one of ``unwanted``."""
+def _excluded(row, unwanted: list[str], roots: list[Path]) -> bool:
+    """Whether the section, or the path of its file below the folder searched, contains one of
+    ``unwanted``."""
     if not unwanted:
         return False
-    text = "\n".join((row["title"], row["crumb"], row["body"], norm(row["path"]))).lower()
+    text = "\n".join((row["title"], row["crumb"], row["body"], _below(row["path"], roots))).lower()
     return any(w in text for w in unwanted)
+
+
+def _below(path: str, roots: list[Path]) -> str:
+    """The part of ``path`` below the folder of ``roots`` it is in, normalized: what --not looks
+    through. Looking through the whole path, --not old left out every file under C:\\folder
+    (f-old-er), matched in a folder above the one searched. A root that is the file itself
+    leaves its name."""
+    key = path_key(Path(path))
+    for root in roots:
+        prefix = prefix_of(path_key(Path(root).resolve()))
+        if key.startswith(prefix):
+            return norm(str(path)[len(prefix):])
+    return norm(os.path.basename(path))
+
+
+def _unwanted_sql(roots: list[Path], unwanted: list[str]) -> tuple[str, list]:
+    """SQL leaving out the sections holding an ``unwanted`` word, for the query that picks the
+    candidates: left out only once CANDIDATES_PER_TERM of them were picked, sections to be left
+    out could take every place and the ones to show were never picked. LIKE folds the case of
+    ASCII letters only and the file's key is not normalized, so this leaves out no more than
+    ``_excluded``, which still decides; the path is the part below the folder searched (``_below``)."""
+    if not unwanted:
+        return "", []
+    below, below_args = "CASE", []
+    for root in roots:
+        prefix = prefix_of(path_key(Path(root).resolve()))
+        below += " WHEN substr(f.key, 1, ?) = ? THEN substr(f.key, ?)"
+        below_args += [len(prefix), prefix, len(prefix) + 1]
+    below += " ELSE '' END"
+    sql, args = "", []
+    for word in unwanted:
+        like = "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        sql += (" AND NOT (c.title LIKE ? ESCAPE '\\' OR c.crumb LIKE ? ESCAPE '\\' OR c.body LIKE ? ESCAPE '\\'"
+                f" OR ({below}) LIKE ? ESCAPE '\\')")
+        args += [like, like, like, *below_args, like]
+    return sql, args
 
 
 def compile_patterns(patterns: list[str]) -> list[re.Pattern]:
@@ -472,8 +511,10 @@ def _search_regex(index, roots, patterns, require_all, exts, limit, per_file, ex
     compiled = compile_patterns([p for p in patterns if p])
     if not compiled:
         return []
-    scope_sql, scope_args = _scope(roots, exts)
     unwanted = _folded(exclude)
+    scope_sql, scope_args = _scope(roots, exts)
+    not_sql, not_args = _unwanted_sql(roots, unwanted)
+    scope_sql, scope_args = scope_sql + not_sql, scope_args + not_args
     candidates: set[int] = set()
     deadline = time.monotonic() + SCAN_SECONDS
     for pattern in compiled:
@@ -502,7 +543,7 @@ def _search_regex(index, roots, patterns, require_all, exts, limit, per_file, ex
             if found is not None:
                 found["at_least"] = True
             break
-        if _excluded(row, unwanted):
+        if _excluded(row, unwanted, roots):
             continue
         text = "\n".join((row["title"], row["crumb"], row["body"]))
         matches = [[m.group(0) for m in p.finditer(text)] for p in compiled]
@@ -552,7 +593,7 @@ def search_names(
         path = norm(r["path"])
         name = os.path.basename(path)
         folded_path, folded_name = path.lower(), name.lower()
-        if any(w in folded_path for w in unwanted):
+        if any(w in _below(r["path"], roots).lower() for w in unwanted):
             continue
         if compiled:
             found = [m.group(0) for p in compiled for m in p.finditer(name)]

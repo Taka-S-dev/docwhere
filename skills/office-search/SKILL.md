@@ -105,7 +105,7 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
    `docwhere show --id` reads) rather than hits of their own.
 
    - A term is matched as written: quote words that must stay together (`"接続 タイムアウト"`).
-   - `--not WORD` (repeatable) leaves out sections containing it, or files whose path does:
+   - `--not WORD` (repeatable) leaves out sections containing it, or files whose path below the searched folder does:
      `--not 旧版 --not 検討資料` when old or draft material crowds the hits ("旧版は除いて").
    - `--name` matches file names (and their folders) instead of the text, for "〜という名前の
      資料どこ？"; it also lists files not read yet or unreadable. Hits are files, not sections.

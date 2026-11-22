@@ -572,3 +572,27 @@ def test_a_section_opening_with_several_bookmarks_is_still_one(tmp_path, index):
     hits = search(index, [root], ["鍋", "強火"], require_all=True)
     assert [Path(h.path).name for h in hits] == ["two.pdf"]
     assert hits[0].elsewhere[0]["location"] == "p.2"
+
+
+def test_sections_left_out_do_not_take_the_places_of_the_ones_to_show(tmp_path, index, monkeypatch):
+    root = tmp_path / "docs"
+    root.mkdir()
+    for i in range(12):
+        (root / f"noise-{i:02d}.txt").write_text("sharedword " * 30, encoding="utf-8")
+    (root / "wanted.txt").write_text("sharedword actual answer", encoding="utf-8")
+    index.sync(root)
+    monkeypatch.setattr("docwhere.search.CANDIDATES_PER_TERM", 10)
+    capped = []
+    hits = search(index, [root], ["sharedword"], exclude=["noise-"], capped=capped)
+    assert [Path(h.path).name for h in hits] == ["wanted.txt"] and capped == []
+
+
+def test_a_word_after_not_is_looked_for_below_the_folder_searched_only(tmp_path, index):
+    root = tmp_path / "folder" / "docs"  # "old" is in "folder", above the folder searched
+    (root / "old").mkdir(parents=True)
+    (root / "spec.txt").write_text("timeout 30", encoding="utf-8")
+    (root / "old" / "spec.txt").write_text("timeout 10", encoding="utf-8")
+    index.sync(root)
+    assert [Path(h.path).parent.name for h in search(index, [root], ["timeout"], exclude=["old"])] == ["docs"]
+    names = search(index, [root], [r"timeout \d+"], exclude=["old"], regex=True)
+    assert [Path(h.path).parent.name for h in names] == ["docs"]
