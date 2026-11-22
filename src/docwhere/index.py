@@ -59,6 +59,14 @@ FILE_TIMEOUT = 180
 # Extracted files are saved in batches; a sync stopped part way loses at most the last batch.
 SAVE_EVERY_FILES = 50
 SAVE_EVERY_SECONDS = 5
+# A file that could not be opened (Word holding it, a share that dropped for a moment) is tried
+# again this long after, though its date and size are the same: given up on until it changed, a
+# file open in Word when it was first read stayed unsearchable. Not at once on every search, so
+# a file no one may read does not start the reader each time.
+RETRY_SECONDS = 300
+# errors of the file, not of its content: the same file may well be read a moment later
+_PASSING_ERRORS = ("PermissionError", "OSError", "BlockingIOError", "TimeoutError", "InterruptedError")
+STALE_NOTE = "could not be read again ({}): its text is as it was when last read"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS roots(
@@ -207,6 +215,8 @@ class Index:
         # asked first: even with IF NOT EXISTS, creating an index waits for the write lock
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'files_family'").fetchone():
             db.execute("CREATE INDEX IF NOT EXISTS files_family ON files(family)")
+        if "retry_at" not in {r["name"] for r in db.execute("PRAGMA table_info(files)")}:
+            db.execute("ALTER TABLE files ADD COLUMN retry_at REAL")  # see RETRY_SECONDS
         if "reading" not in {r["name"] for r in db.execute("PRAGMA table_info(reader)")}:
             db.execute("ALTER TABLE reader ADD COLUMN reading TEXT")  # files being read now, as JSON
         if "seconds_left" not in {r["name"] for r in db.execute("PRAGMA table_info(reader)")}:
@@ -252,14 +262,16 @@ class Index:
         else:
             on_disk = {path_key(p): (p, st.st_mtime_ns, st.st_size) for p, st in _walk(root, matcher, hits, stats.unlisted)}
         stats.left_out = {(self._root_path(k), p): hits.get((k, p), 0) for k, p in matcher.sources()}
-        known = {r["key"]: r for r in self._files_under(root_key, "id, key, mtime_ns, size, version, error, sha256, pictures")}
+        known = {r["key"]: r for r in self._files_under(root_key, "id, key, mtime_ns, size, version, error, sha256, pictures, retry_at")}
         stats.files = len(on_disk)
         counting = self.counting_pictures()
 
         # A folder that could not be listed (no permission, a share that dropped) says nothing
         # about its files: they stay in the index, rather than be dropped now and read again later.
         unseen = tuple(prefix_of(path_key(folder)) for folder in stats.unlisted)
-        gone = [r["id"] for k, r in known.items() if k not in on_disk and not k.startswith(unseen)]
+        unseen_files = {path_key(Path(p)) for p in stats.unlisted}  # a file whose details could not be had
+        gone = [r["id"] for k, r in known.items()
+                if k not in on_disk and k not in unseen_files and not k.startswith(unseen)]
         todo = [
             (k, p, mtime, size, _comparable_hash(known.get(k), size, counting))
             for k, (p, mtime, size) in on_disk.items()
@@ -365,7 +377,7 @@ class Index:
             rows = {
                 r["key"]: r
                 for r in self.db.execute(
-                    f"SELECT key, mtime_ns, size, version, error, pictures FROM files WHERE key IN ({marks})",
+                    f"SELECT key, mtime_ns, size, version, error, pictures, retry_at FROM files WHERE key IN ({marks})",
                     [t[0] for t in batch]
                 )
             }
@@ -534,23 +546,33 @@ class Index:
         note: str | None = None,
         pictures: str | None = None,
     ) -> None:
-        row = self.db.execute("SELECT id FROM files WHERE key = ?", (key,)).fetchone()
+        row = self.db.execute("SELECT id, note FROM files WHERE key = ?", (key,)).fetchone()
         read_ms = round(seconds * 1000)
+        passing = error is not None and error.split(":", 1)[0] in _PASSING_ERRORS
+        retry_at = time.time() + RETRY_SECONDS if passing else None
+        if passing and row and self.db.execute("SELECT 1 FROM chunks WHERE file_id = ? LIMIT 1", (row["id"],)).fetchone():
+            # read before, and only not now: what was read stays searchable, said to be as it was
+            # (deleted, the sections of a file open in Word went from the search until Word let go)
+            stale = STALE_NOTE.format(error)
+            kept = [n for n in (row["note"] or "").split("; ") if n and not n.startswith(STALE_NOTE[:24])]
+            self.db.execute("UPDATE files SET mtime_ns = ?, size = ?, retry_at = ?, note = ? WHERE id = ?",
+                            (mtime, size, retry_at, "; ".join([stale, *kept]), row["id"]))
+            return
         if row:
             file_id = row["id"]
             self.db.execute("DELETE FROM chunks WHERE file_id = ?", (file_id,))
             self.db.execute(
                 "UPDATE files SET path = ?, mtime_ns = ?, size = ?, version = ?, error = ?, read_ms = ?, sha256 = ?,"
-                " note = ?, pictures = ?, family = ? WHERE id = ?",
+                " note = ?, pictures = ?, family = ?, retry_at = ? WHERE id = ?",
                 (str(path), mtime, size, EXTRACTOR_VERSION, error, read_ms, digest, note, pictures,
-                 family(str(path))[0], file_id),
+                 family(str(path))[0], retry_at, file_id),
             )
         else:
             file_id = self.db.execute(
-                "INSERT INTO files(key, path, mtime_ns, size, version, error, read_ms, sha256, note, pictures, family)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO files(key, path, mtime_ns, size, version, error, read_ms, sha256, note, pictures, family,"
+                " retry_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (key, str(path), mtime, size, EXTRACTOR_VERSION, error, read_ms, digest, note, pictures,
-                 family(str(path))[0]),
+                 family(str(path))[0], retry_at),
             ).lastrowid
         first = self._new_chunk_ids(len(chunks))
         self.db.executemany(
@@ -678,7 +700,7 @@ class Index:
             on_disk = {}
         else:
             on_disk = {path_key(p): (st.st_mtime_ns, st.st_size) for p, st in _walk(root, matcher, {})}
-        known = {r["key"]: r for r in self._files_under(root_key, "key, mtime_ns, size, version, error, pictures")}
+        known = {r["key"]: r for r in self._files_under(root_key, "key, mtime_ns, size, version, error, pictures, retry_at")}
         counting = self.counting_pictures()
 
         def counts(within: str) -> dict:
@@ -808,6 +830,8 @@ def _current(row: sqlite3.Row | None, mtime: int, size: int, counting: bool = Fa
     again, so that turning the count on reaches the files already in the index."""
     if row is None or (row["mtime_ns"], row["size"]) != (mtime, size):
         return False
+    if "retry_at" in row.keys() and row["retry_at"] is not None and time.time() >= row["retry_at"]:  # noqa: SIM118
+        return False  # could not be opened last time: tried again (RETRY_SECONDS)
     if row["error"] is not None:
         return row["version"] == EXTRACTOR_VERSION
     ext = os.path.splitext(row["key"])[1].lower()
@@ -846,7 +870,13 @@ def _walk(root: Path, matcher: Matcher, hits: dict, unlisted: list[str] | None =
                 continue
             try:
                 st = path.stat()
+            except FileNotFoundError:
+                continue  # deleted while the folder was listed
             except OSError:
+                # there, but not to be looked at just now: as a folder that could not be listed,
+                # it is kept as last read (dropped, it left the search until the next read)
+                if unlisted is not None:
+                    unlisted.append(str(path))
                 continue
             yield path, st
 
