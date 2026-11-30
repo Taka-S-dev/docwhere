@@ -48,6 +48,16 @@ COLLECTED_NAME = "collected.json"  # hits collected in the search tab, beside th
 MAX_COLLECTED = 50  # hits one reading page shows together
 SEARCH_POOL = 1000  # hits the search tab can list ("show more"), counted by kind, format and folder
 SLOW_SHORT = 1.0  # seconds a search with a two-letter term may take before the tab says why
+HISTORY_NAME = "search_history.json"  # the search tab's recent searches, beside the index
+MAX_HISTORY = 50  # searches kept, the ones kept on top among them
+HISTORY_MERGE = 30.0  # seconds: a search typed on from the one before it within them replaces it
+RELAX_MAX = 8  # ways to loosen a search that found nothing, counted at most
+RELAX_SECONDS = 4.0  # and the time they may take together: past it, the rest are not counted
+RESULT_ORDERS = ("file", "rank")  # the search tab's list: grouped by file, or every hit in rank order
+TAB_TITLES = {"folders": "フォルダ", "map": "地図", "search": "検索"}  # the window's title follows the tab
+# a recent search's fields: its text fields with their longest length, and its switches
+_HISTORY_TEXT = {"text": 500, "scope": 1000, "scope_name": 300, "within": 1000, "within_shown": 300}
+_HISTORY_SWITCHES = ("all", "name", "regex", "variants", "within_file", "pinned")
 from docwhere.search import SYNONYMS_NAME  # noqa: E402  (kept importable from here)
 PREVIEW_DPI = 110  # a page drawn in the search tab's pane: about the pane's width, small enough to send at once
 PREVIEW_MODES = ("text", "page")  # the search tab's pane: the section's text, or its page as a picture
@@ -128,6 +138,8 @@ class ManageApi:
         self._page_asked = 0  # page pictures asked for so far: one that waited behind a newer one is dropped
         self._roots_cache = None  # (what the index looked like, its folders with their counts, when counted)
         self._roots_lock = threading.Lock()
+        self._history_lock = threading.Lock()  # two searches settling at once write the file in turn
+        self._tab = "folders"  # the tab showing, which the window's title names
 
     def _index(self) -> Index:
         return Index(self._db)
@@ -171,25 +183,58 @@ class ManageApi:
                     "map_inside": inside,
                 })
             queued = [q["path"] for q in index.db.execute("SELECT path FROM queue ORDER BY requested_at")]
-            reader = background.state(index)
-            state = None
-            if reader is not None:
-                state = {
-                    "current": reader.current, "done": reader.done, "total": reader.total, "rate": reader.rate(),
-                    "seconds_left": reader.seconds_left(),
-                    "queued": reader.queued, "reading": reader.reading,
-                }
             return {
                 "roots": out,
                 "pending": [q for q in queued if path_key(Path(q)) not in keys],  # added, not read yet
-                "reader": state,
-                "disk_low": index.disk_low(),  # bytes free, when too few to go on reading
-                "disk_min": MIN_FREE_BYTES,
-                "disk": index.path.anchor,
-                "now": time.time(),
+                **self._reading(index),
             }
         finally:
             index.close()
+
+    @staticmethod
+    def _reading(index: Index) -> dict:
+        """The background reader's state and the room left for it: what the window shows of
+        reading on every tab."""
+        reader = background.state(index)
+        state = None
+        if reader is not None:
+            state = {
+                "current": reader.current, "done": reader.done, "total": reader.total, "rate": reader.rate(),
+                "seconds_left": reader.seconds_left(),
+                "queued": reader.queued, "reading": reader.reading,
+            }
+        return {
+            "reader": state,
+            "disk_low": index.disk_low(),  # bytes free, when too few to go on reading
+            "disk_min": MIN_FREE_BYTES,
+            "disk": index.path.anchor,
+            "now": time.time(),
+        }
+
+    @bridge_method
+    def status(self) -> dict:
+        """Only the reading (``overview`` without the folders): asked every second or so while
+        the folders tab is not showing, so no folder is counted or looked at on disk."""
+        index = self._index()
+        try:
+            return self._reading(index)
+        finally:
+            index.close()
+
+    @bridge_method
+    def tab_shown(self, tab: str) -> str:
+        """Told by the page which tab it shows: the window's title names it."""
+        from docwhere import window as viewer_window
+
+        if tab in TAB_TITLES:
+            self._tab = tab
+            viewer_window._set_window_title(self._title())
+        return self._title()
+
+    def _title(self) -> str:
+        from docwhere import window as viewer_window
+
+        return f"{viewer_window.title(self._db)} - {TAB_TITLES[self._tab]}"
 
     def _counted_roots(self, index: Index) -> list[dict]:
         """``index.roots()`` with its counts made again only when the files changed since (one
@@ -558,7 +603,7 @@ class ManageApi:
             # how many sections matched, in how many files; and, in one search, first a few of each
             # file, so one long manual does not fill the list, then every other match in rank
             # order, whatever its file, which "show more" reads on into
-            counted: dict = {"then_rest": True}
+            counted: dict = {"then_rest": True, "by_file": {}}
             pool = run(terms + variants, exclude, every, SEARCH_POOL, capped, FIRST_PER_FILE, counted)
             for hit in pool[: counted.get("first", len(pool))]:
                 hit["first"] = True
@@ -569,7 +614,7 @@ class ManageApi:
                 # searched again within the format and folders chosen: picked from the first
                 # SEARCH_POOL of every format, a format whose hits ranked below them showed none
                 within, exts = self._narrowed(roots, chosen)
-                again: dict = {"then_rest": True}
+                again: dict = {"then_rest": True, "by_file": {}}
                 narrow = run(terms + variants, exclude, every, SEARCH_POOL, None, FIRST_PER_FILE, again, within, exts)
                 for hit in narrow[: again.get("first", len(narrow))]:
                     hit["first"] = True
@@ -585,10 +630,8 @@ class ManageApi:
             if stuck:  # and not searched again below without the exclusions: it would stop the same way
                 hints.append("正規表現の照合に時間がかかりすぎたため、途中で打ち切りました。(a+)+ のように"
                              "繰り返しの中に繰り返しがある書き方は、何時間もかかることがあります。書き方を変えてください")
-            if not pool and not stuck and exclude and run(terms + variants, [], every, 1):
-                hints.append(f"除外（{'、'.join(exclude)}）を外すと見つかります")
-            if not pool and not stuck and every and len(terms) > 1 and run(terms, exclude, False, 1):
-                hints.append("「すべての語を含む」を外すと見つかります")
+            # nothing found: the ways to loosen the search are counted apart (see relax), once
+            # the page has shown that nothing was found
             if capped:
                 hints.append(f"{'、'.join(capped)} は当たる節が多すぎるか、調べるのに時間がかかりすぎるため、一部だけを調べました。"
                              "探している箇所が出ないときは、語を足して「すべての語を含む」にするか、範囲を絞ってください")
@@ -602,7 +645,17 @@ class ManageApi:
                 elif short and time.monotonic() - started > SLOW_SHORT:
                     hints.append(f"{'、'.join(short)} のような 2 文字の語は索引を使わずに探すため、時間がかかります。"
                                  "3 文字以上の語を足すと速くなります")
+            # each listed file's sections matched in all, for the list grouped by file: of every
+            # match when the search counted them (not when a term had more than it looked at),
+            # else of the listed hits only
+            by_file = (again if narrowed else counted).get("by_file") or {}
+            listed: dict[str, int] = {}
+            for hit in kept:
+                listed[hit["path"]] = listed.get(hit["path"], 0) + 1
+            every_match = bool(by_file) and not name and not (again if narrowed else counted).get("at_least")
+            file_counts = {p: max(by_file.get(p, 0), n) if every_match else n for p, n in listed.items()}
             return {
+                "file_counts": file_counts, "file_counts_all": every_match,
                 # every match is counted; the list holds the first SEARCH_POOL of them
                 "hits": kept, "first": sum(1 for h in kept if h.get("first")),
                 "total": len(kept) if narrowed else counted.get("sections", len(kept)),
@@ -811,14 +864,220 @@ class ManageApi:
         return kept if kept in PREVIEW_MODES else PREVIEW_MODES[0]
 
     @bridge_method
+    def result_order(self, order: str | None = None) -> str:
+        """How the search tab lists hits, "file" (grouped by file) or "rank"; with ``order``,
+        chosen from now on. Kept in the settings file, as the pane's choice is."""
+        if order in RESULT_ORDERS:
+            save_settings(self._db, search_order=order)
+            return order
+        kept = load_settings(self._db).get("search_order")
+        return kept if kept in RESULT_ORDERS else RESULT_ORDERS[0]
+
+    # ---- a search that found nothing: the ways to loosen it, each with what it would find
+
+    def _count_for(self, index: Index, query: dict, groups: list) -> tuple[int, bool] | None:
+        """How many sections (files, searching by name) ``query`` finds, and whether that is a
+        lower bound; None when it cannot be searched (no term, a place outside its scope, a
+        pattern that does not compile). Only counted: no hit is kept to be opened."""
+        from docwhere.search import PatternError, expand_variants, parse_query, search, search_names
+
+        terms, exclude = parse_query(str(query.get("text") or "")[:500])
+        if not terms:
+            return None
+        regex, name, every = bool(query.get("regex")), bool(query.get("name")), bool(query.get("all"))
+        try:
+            roots, _ = self._scope_roots(index, str(query.get("scope") or ""))
+            if query.get("within"):
+                roots = [self._within(index, roots, str(query["within"]))["at"]]
+            chosen = query.get("facet") if isinstance(query.get("facet"), dict) else {}
+            # a facet as the search narrows to it again: its folders and format (a kind's or a
+            # folder's hits are not checked one by one here, so the count may be a little more)
+            where, exts = self._narrowed(roots, chosen) if any(chosen.values()) else (roots, None)
+            if not where:
+                return 0, False
+            if name:
+                hits = search_names(index, where, terms, exts=exts, limit=SEARCH_POOL, exclude=exclude, regex=regex)
+                return len(hits), len(hits) >= SEARCH_POOL
+            variants = expand_variants(terms, groups) if query.get("variants") and not regex else []
+            found: dict = {}
+            search(index, where, terms + variants, require_all=every, exts=exts, limit=1, per_file=1,
+                   exclude=exclude, regex=regex, found=found, groups=groups)
+        except (LookupError, PatternError):
+            return None
+        return found.get("sections", 0), bool(found.get("at_least"))
+
+    @staticmethod
+    def _query_text(terms: list[str], exclude: list[str]) -> str:
+        """Terms and words left out written back as they are typed (see search.parse_query)."""
+        def quoted(t: str) -> str:
+            return f'"{t}"' if any(c.isspace() for c in t) or t.startswith("-") else t
+        return " ".join([*map(quoted, terms), *(f"-{quoted(x)}" for x in exclude)])
+
+    @bridge_method
+    def relax(self, query: dict) -> dict:
+        """For a search that found nothing (``query`` as ``search`` takes it): the conditions
+        that could be dropped, one at a time, each with how many it would find. {ways: [{label,
+        apply, count, more}], cut}: ``apply`` holds the fields of the query to change, ``more``
+        says the count is a lower bound, ``cut`` that some ways were not counted for time.
+        The most likely first: the narrowing chosen, then the place, the scope, the switches,
+        the words left out, each term (with more than one), searching names or text instead."""
+        from docwhere.search import load_variant_groups, parse_query
+
+        text = str(query.get("text") or "")[:500]
+        terms, exclude = parse_query(text)
+        if not terms:
+            return {"ways": [], "cut": False}
+        regex, name = bool(query.get("regex")), bool(query.get("name"))
+        facet = query.get("facet") if isinstance(query.get("facet"), dict) else {}
+        ways: list[tuple[str, dict]] = []
+        names = {"kind": "種類", "ext": "形式", "folder": "フォルダ"}
+        for key, value in facet.items():
+            if value and key in names:
+                ways.append((f"{names[key]}（{value}）の絞り込みを外す", {"facet": {**facet, key: ""}}))
+        if query.get("within"):
+            index = self._index()
+            try:
+                one_file = index.db.execute("SELECT 1 FROM files WHERE key = ?",
+                                            (path_key(Path(str(query["within"]))),)).fetchone() is not None
+            finally:
+                index.close()
+            ways.append(("ファイルの指定をやめる" if one_file else "場所の指定をやめる", {"within": ""}))
+        if query.get("scope"):
+            ways.append(("すべてのフォルダで探す", {"scope": "", "within": ""}))
+        if query.get("all") and len(terms) > 1:
+            ways.append(("「すべての語を含む」を外す", {"all": False}))
+        if exclude:
+            ways.append((f"除外（{'、'.join(exclude)}）を外す", {"text": self._query_text(terms, [])}))
+        if len(terms) > 1:
+            for term in terms[:4]:
+                rest = [t for t in terms if t != term]
+                ways.append((f"「{term}」を外す", {"text": self._query_text(rest, exclude)}))
+        if not (regex or name) and not query.get("variants"):
+            ways.append(("言い換えも探す", {"variants": True}))
+        ways.append(("本文で探す", {"name": False}) if name else ("ファイル名で探す", {"name": True}))
+        if regex:
+            ways.append(("正規表現をやめる", {"regex": False}))
+
+        groups = load_variant_groups(self._db.with_name(SYNONYMS_NAME))
+        out, cut = [], False
+        deadline = time.monotonic() + RELAX_SECONDS
+        index = self._index()
+        try:
+            for label, change in ways[:RELAX_MAX]:
+                if time.monotonic() > deadline:
+                    cut = True
+                    break
+                counted = self._count_for(index, {**query, **change}, groups)
+                if counted is not None:
+                    out.append({"label": label, "apply": change, "count": counted[0], "more": counted[1]})
+        finally:
+            index.close()
+        return {"ways": out, "cut": cut or len(ways) > RELAX_MAX}
+
+    # ---- the search tab's recent searches: kept beside the index, the ones kept on top first
+
+    @staticmethod
+    def _history_entry(raw) -> dict | None:
+        """``raw`` as a history entry, every field checked; None for anything else."""
+        if not isinstance(raw, dict):
+            return None
+        entry = {k: " ".join(str(raw.get(k) or "").split())[:n] if k == "text" else str(raw.get(k) or "")[:n]
+                 for k, n in _HISTORY_TEXT.items()}
+        if not entry["text"]:
+            return None
+        entry.update({k: bool(raw.get(k)) for k in _HISTORY_SWITCHES})
+        facet = raw.get("facet") if isinstance(raw.get("facet"), dict) else {}
+        entry["facet"] = {k: str(facet.get(k) or "")[:200] for k in ("kind", "ext", "folder")}
+        try:
+            entry["at"] = float(raw.get("at") or 0)
+        except (TypeError, ValueError):
+            entry["at"] = 0.0
+        entry["id"] = str(raw.get("id") or "")[:40]
+        return entry
+
+    @staticmethod
+    def _same_search(a: dict, b: dict, but: tuple = ()) -> bool:
+        keys = ("text", "scope", "within", "all", "name", "regex", "variants", "facet")
+        return all(a[k] == b[k] for k in keys if k not in but)
+
+    def _history(self) -> list[dict]:
+        try:
+            data = json.loads(self._db.with_name(HISTORY_NAME).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        items = data.get("items") if isinstance(data, dict) else None
+        entries = [e for e in map(self._history_entry, items if isinstance(items, list) else []) if e and e["id"]]
+        return entries[:MAX_HISTORY]
+
+    def _keep_history(self, items: list[dict]) -> dict:
+        # newest first; the ones kept on top are listed first, and never pushed out by new ones
+        pinned = [e for e in items if e["pinned"]][:MAX_HISTORY]
+        rest = sorted((e for e in items if not e["pinned"]), key=lambda e: -e["at"])[: MAX_HISTORY - len(pinned)]
+        items = pinned + rest
+        path = self._db.with_name(HISTORY_NAME)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": 1, "items": items}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+        return {"items": items}
+
+    @bridge_method
+    def history(self) -> dict:
+        items = self._history()
+        return {"items": [e for e in items if e["pinned"]] + sorted((e for e in items if not e["pinned"]), key=lambda e: -e["at"])}
+
+    @bridge_method
+    def remember_search(self, entry: dict) -> dict:
+        """Keep a search done in the tab (its words, scope, place, switches and narrowing). The
+        same search again moves to the top; one typed on from the newest within HISTORY_MERGE
+        seconds (タイム, then タイムアウト) takes its place, so the words typed on the way are not kept."""
+        import uuid
+
+        new = self._history_entry({**(entry if isinstance(entry, dict) else {}), "pinned": False})
+        with self._history_lock:
+            items = self._history()
+            if new is None:
+                return self.history()
+            new["at"] = time.time()
+            same = next((e for e in items if self._same_search(e, new)), None)
+            if same is not None:
+                items.remove(same)
+                new.update(id=same["id"], pinned=same["pinned"])
+            else:
+                new["id"] = uuid.uuid4().hex[:12]
+                newest = next((e for e in sorted(items, key=lambda e: -e["at"]) if not e["pinned"]), None)
+                if (newest is not None and new["at"] - newest["at"] < HISTORY_MERGE
+                        and self._same_search(newest, new, but=("text",))
+                        and (new["text"].startswith(newest["text"]) or newest["text"].startswith(new["text"]))):
+                    items.remove(newest)
+            self._keep_history([new, *items])
+        return self.history()
+
+    @bridge_method
+    def pin_search(self, entry_id: str, pinned: bool) -> dict:
+        """Keep a search on top of the list (or no longer)."""
+        with self._history_lock:
+            items = self._history()
+            for e in items:
+                if e["id"] == entry_id:
+                    e["pinned"] = bool(pinned)
+            self._keep_history(items)
+        return self.history()
+
+    @bridge_method
+    def forget_search(self, entry_id: str) -> dict:
+        with self._history_lock:
+            self._keep_history([e for e in self._history() if e["id"] != entry_id])
+        return self.history()
+
+    @bridge_method
     def copy(self, text: str) -> bool:
-        """Put ``text`` (a citation) on the clipboard."""
+        """Put ``text`` (a citation, a path, or the investigation list's citations) on the clipboard."""
         import win32clipboard
 
         win32clipboard.OpenClipboard()
         try:
             win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardText(str(text)[:4000], win32clipboard.CF_UNICODETEXT)
+            win32clipboard.SetClipboardText(str(text)[:20000], win32clipboard.CF_UNICODETEXT)
         finally:
             win32clipboard.CloseClipboard()
         return True
@@ -1003,7 +1262,7 @@ class ManageApi:
         from docwhere import window as viewer_window
 
         viewer_window.save_settings_values(self._db, values)
-        viewer_window._set_window_title(f"{viewer_window.title(self._db)} - インデックス")
+        viewer_window._set_window_title(self._title())
         return viewer_window.settings_values(self._db)
 
     @bridge_method
@@ -1154,8 +1413,9 @@ def run(db: Path, tab: str = "folders") -> None:
 
     geometry = viewer_window.usable_geometry(load_settings(db).get("manage_window") or {})
     api = ManageApi(db)
+    api._tab = tab if tab in TAB_TITLES else "folders"
     win = webview.create_window(
-        f"{viewer_window.title(db)} - インデックス", url=page.as_uri() + (f"#{tab}" if tab in TABS[1:] else ""), js_api=api,
+        f"{viewer_window.title(db)} - {TAB_TITLES.get(tab, TAB_TITLES['folders'])}", url=page.as_uri() + (f"#{tab}" if tab in TABS[1:] else ""), js_api=api,
         width=geometry.get("width", DEFAULT_SIZE[0]), height=geometry.get("height", DEFAULT_SIZE[1]),
         x=geometry.get("x"), y=geometry.get("y"), maximized=bool(geometry.get("maximized")),
         min_size=(720, 520), text_select=True,
@@ -1247,7 +1507,7 @@ def ask_discard(hwnd: int | None) -> bool:
 
 # ---- the page --------------------------------------------------------------------------------
 
-# Without the window (opened in a browser), the page says where it works; the script replaces it.
+# The folders tab says it is loading until the script, injected by the window, fills it in.
 BODY = """<div class="wrap" id="app">
 <div class="topbar">
 <nav class="tabs" id="tabs" role="tablist" aria-label="表示するもの" hidden>
@@ -1255,13 +1515,13 @@ BODY = """<div class="wrap" id="app">
   <button type="button" role="tab" id="tab-map" aria-controls="panel-map" aria-selected="false" data-tab="map" tabindex="-1" title="資料の地図: どのフォルダに何の資料があるかを書いた表（notes.csv）。AI はこれを見て探す場所を選びます">地図</button>
   <button type="button" role="tab" id="tab-search" aria-controls="panel-search" aria-selected="false" data-tab="search" tabindex="-1">検索</button>
 </nav>
-<button type="button" class="link" id="settings-open" data-act="settings" hidden title="PDF を開くアプリ、ウィンドウの名前、回答ページの開き方">設定</button>
+<button type="button" class="link" id="settings-open" data-act="settings" hidden title="PDF を開くアプリ、ウィンドウの名前、読み取り画面の開き方">設定</button>
 </div>
 <div id="panel-folders" role="tabpanel" aria-labelledby="tab-folders">
 <header class="head">
   <div class="head-text">
     <h1>インデックス</h1>
-    <p class="summary" id="summary">docwhere manage で開いた窓の中で使えます。</p>
+    <p class="summary" id="summary">読み込んでいます…</p>
     <p class="aside">検索用に、文書の文字を読み取ってこの PC に保存します。元のファイルは変更しません。</p>
     <p class="checked" id="checked" hidden><span id="checked-text"></span><button type="button" class="link" data-act="recheck">再確認</button></p>
   </div>
@@ -1332,42 +1592,72 @@ BODY = """<div class="wrap" id="app">
   </div>
 </header>
 <div class="search-bar" id="search-bar-box">
-  <input type="search" id="q" placeholder="探す語（空白で区切る。-旧版 で除外、&quot;…&quot; でひと続きの語句）" autocomplete="off"
-    spellcheck="false" aria-label="探す語" aria-controls="results">
-  <select id="scope" aria-label="探す範囲"><option value="">すべてのフォルダ</option></select>
-  <span class="place-box" title="探す場所（フォルダか、1 つのファイル）。空なら範囲の全体を探します">
+  <span class="q-box">
+    <input type="search" id="q" placeholder="探す語（空白で区切る。-旧版 で除外、&quot;…&quot; でひと続きの語句）" autocomplete="off"
+      spellcheck="false" role="combobox" aria-label="探す語" aria-controls="results" aria-expanded="false" aria-autocomplete="list">
+    <ul class="place-list history-list" id="history-list" role="listbox" aria-label="最近の検索" hidden></ul>
+  </span>
+  <select id="scope" aria-label="範囲（探すインデックスのフォルダか、地図の種類）"
+    title="範囲: どのフォルダ（インデックスに入れたフォルダか、地図の種類）を探すか"><option value="">範囲: すべてのフォルダ</option></select>
+  <span class="place-box" title="場所: 範囲の中の、探すフォルダか 1 つのファイル。空なら範囲の全体を探します">
     <span class="place-root" id="place-root" hidden></span>
-    <input type="search" id="place" placeholder="場所（空 = 全体）" autocomplete="off" spellcheck="false"
-      role="combobox" aria-label="探す場所を、フォルダやファイルの名前の一部で選ぶ" aria-controls="place-list" aria-expanded="false"
+    <input type="search" id="place" placeholder="場所: 範囲の中のフォルダ・ファイル" autocomplete="off" spellcheck="false"
+      role="combobox" aria-label="範囲の中で探す場所を、フォルダやファイルの名前の一部で選ぶ" aria-controls="place-list" aria-expanded="false"
       aria-autocomplete="list">
     <ul class="place-list" id="place-list" role="listbox" aria-label="場所の候補" hidden></ul>
   </span>
 </div>
+<div class="conds" id="conds" role="group" aria-label="いま効いている条件" hidden></div>
 <div class="search-opts">
-  <label title="サーバ／サーバー、ログイン／ログオンのような言い方の違いも一緒に探します"><input type="checkbox" id="opt-variants" checked>言い換えも探す</label>
+  <label id="variants-label" title="サーバ／サーバー、ログイン／ログオンのような言い方の違いも一緒に探します"><input type="checkbox" id="opt-variants" checked aria-describedby="variants-off">言い換えも探す</label>
+  <span class="opt-off" id="variants-off" hidden>（正規表現・ファイル名では使いません）</span>
+  <label title="すべての語を含む節だけを出します"><input type="checkbox" id="opt-all">すべての語を含む</label>
   <button type="button" class="link" data-act="synonyms" title="自分の言い換え（帳票／レポートなど）を書き足します">言い換えを編集</button>
   <button type="button" class="link" id="more-opts-toggle" aria-expanded="false" aria-controls="more-opts">詳細条件</button>
   <span class="more-opts" id="more-opts" hidden>
-    <label><input type="checkbox" id="opt-all">すべての語を含む</label>
     <label><input type="checkbox" id="opt-name">ファイル名で探す</label>
     <label><input type="checkbox" id="opt-regex">正規表現</label>
   </span>
-  <span class="search-meta" id="search-meta" aria-live="polite"></span>
+  <span class="seg-group" id="order" role="group" aria-label="結果の並べ方">
+    <button type="button" class="seg" data-order="file" aria-pressed="true" title="同じファイルの当たりをまとめます。← → でたたむ・開く">ファイルごと</button><button type="button" class="seg" data-order="rank" aria-pressed="false" title="当たりのよい順に、ファイルを問わず並べます">当たり順</button>
+  </span>
+  <button type="button" class="link" id="keys-open" aria-expanded="false" aria-controls="keys" title="キー操作の一覧（? または Ctrl+/）">キー</button>
+  <span class="search-meta" id="search-meta"></span>
+  <span class="sr" id="search-live" aria-live="polite"></span>
+</div>
+<div class="keys-pop" id="keys" role="dialog" aria-label="キー操作" hidden>
+  <table>
+    <tr><th>↑ ↓、PageUp PageDown</th><td>結果を選ぶ（Home End は入力欄の外で）</td></tr>
+    <tr><th>← →</th><td>ファイルをたたむ・開く（結果の一覧を選んでいるとき）</td></tr>
+    <tr><th>Enter</th><td>読み取り画面で開く（ファイル名で見つけたものはファイルを開く）</td></tr>
+    <tr><th>Ctrl+Enter</th><td>ファイルをその箇所で開く</td></tr>
+    <tr><th>Alt+PageDown / Alt+PageUp</th><td>右の中身を送る・戻す</td></tr>
+    <tr><th>Alt+↓ / Alt+↑</th><td>右の中身で、次・前の語へ</td></tr>
+    <tr><th>Ctrl+Shift+C</th><td>出典をコピー</td></tr>
+    <tr><th>Ctrl+Alt+C</th><td>パスをコピー</td></tr>
+    <tr><th>空の入力欄で ↓</th><td>最近の検索（Delete で消す、Ctrl+B で上に留める）</td></tr>
+    <tr><th>Esc</th><td>開いている一覧を閉じる。なければ探す語を選ぶ（消しません）</td></tr>
+    <tr><th>/ または Ctrl+F</th><td>探す語の欄へ</td></tr>
+    <tr><th>? または Ctrl+/</th><td>この一覧を開く・閉じる</td></tr>
+    <tr><th>Ctrl+1 / 2 / 3</th><td>フォルダ・地図・検索のタブへ</td></tr>
+  </table>
 </div>
 <div class="collect-bar" id="collect-bar" hidden>
-  <span class="collect-count" id="collect-count"></span>
+  <button type="button" class="link collect-count" id="collect-count" aria-expanded="false" aria-controls="collect-panel" title="リストの中身を見る・外す"></button>
   <input type="text" id="collect-title" maxlength="200" placeholder="ページの名前（省略可）" aria-label="リストから開くページの名前">
   <button type="button" class="btn primary" data-act="collect-view" title="調査リストの箇所を読み取り画面に並べます。質問の履歴にも残ります">リストを見る</button>
+  <button type="button" class="btn" data-act="collect-cite" title="リストの箇所の出典を、1 行に 1 件ずつコピーします">出典をまとめてコピー</button>
   <button type="button" class="btn" data-act="collect-clear">空にする</button>
+  <ul class="collect-items" id="collect-panel" aria-label="調査リストの箇所" hidden></ul>
 </div>
 <p class="search-note" id="search-note" hidden></p>
 <div class="facets" id="facets" hidden></div>
 <div class="search-body" id="search-body" hidden>
   <div class="search-list">
-    <ol class="results" id="results" role="listbox" aria-label="検索結果"></ol>
+    <ol class="results" id="results" role="listbox" aria-label="検索結果" tabindex="0"></ol>
     <div class="search-more" id="search-more" hidden>
       <button type="button" class="btn" id="more-hits" data-act="more-hits" hidden>もっと見る</button>
-      <button type="button" class="btn" id="view-all" data-act="view-all" title="上から順に、該当箇所に枠を付けて読み取り画面に並べます">該当箇所をまとめて見る</button>
+      <button type="button" class="btn" id="view-all" data-act="view-all" title="上から順に、該当箇所に枠を付けて読み取り画面に並べます">まとめて読み取り画面で見る</button>
     </div>
   </div>
   <aside class="preview" id="preview" aria-label="選んだ結果の中身"></aside>
@@ -1376,7 +1666,7 @@ BODY = """<div class="wrap" id="app">
   <p class="empty-title">インデックスにある資料から探します</p>
   <p>語を空白で区切ると、どれかを含む節が出ます。多くの語を含む節や、見出しに語がある節ほど上に出ます。</p>
   <p>-旧版 のように前に - を付けると、その語を含む節やフォルダを外します。&quot;接続 タイムアウト&quot; のように引用符で囲むと、ひと続きの語句として探します。</p>
-  <p>↑↓ で結果を選ぶと、右にその箇所の中身が出ます。Enter（またはダブルクリック）で根拠に枠を付けた読み取り画面が開き、Ctrl+Shift+C で出典をコピーできます。</p>
+  <p>↑↓ で結果を選ぶと、右にその箇所の中身が出ます。Enter（またはダブルクリック）で根拠に枠を付けた読み取り画面が開き、Ctrl+Enter でファイルをその箇所で開きます。ほかのキーは「キー」か ? で見られます。</p>
 </div>
 </div>
 </div>
@@ -1412,7 +1702,7 @@ BODY = """<div class="wrap" id="app">
   <label class="check"><input type="checkbox" name="pictures"> PDF の中の画像を数える（表や画面が画像になっているページを、検索の結果で知らせます）</label>
   <p class="hint">画像の中の文字は読みません。数えると、画像の多い PDF の読み込みが 4 割ほど長くなります。切り替えた後の読み込みから変わります。</p>
   <fieldset>
-    <legend>回答ページの開き方</legend>
+    <legend>読み取り画面の開き方</legend>
     <label class="choice"><input type="radio" name="viewer" value="window"> 専用のウィンドウ</label>
     <label class="choice"><input type="radio" name="viewer" value="browser"> ブラウザ</label>
   </fieldset>
@@ -1426,6 +1716,7 @@ STYLE = """
 body { margin: 0; background: var(--bg); color: var(--ink);
   font: 14px/1.6 "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", sans-serif; }
 .wrap { max-width: 1400px; margin: 0 auto; padding: 24px 24px 80px; }  /* one width for every tab and state: nothing jumps sideways */
+.on-search .wrap { max-width: none; }  /* the list and the pane beside it use a wide window's width */
 button { font: inherit; }
 .btn { padding: 5px 14px; color: var(--ink); background: var(--surface); border: 1px solid var(--rule);
   border-radius: 6px; cursor: pointer; white-space: nowrap; }
@@ -1523,6 +1814,43 @@ html { scrollbar-gutter: stable; }
 .place-none { padding: 6px 10px; color: var(--muted); font-size: 13px; }
 .search-bar select { max-width: 30%; padding: 0 10px; font: inherit; color: var(--ink); background: var(--surface);
   border: 1px solid var(--rule); border-radius: 8px; }
+/* the query box, with the recent searches under it */
+.q-box { position: relative; display: flex; flex: 1; min-width: 0; }
+.history-list { left: 0; right: auto; width: 100%; min-width: 24em; }
+.history-list .place-opt { align-items: center; font-family: inherit; font-size: 14px; }
+.h-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.place-opt[aria-selected="true"] .h-meta, .place-opt:hover .h-meta { color: inherit; }
+.h-btn { flex: none; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: transparent;
+  color: inherit; cursor: pointer; font-size: 14px; line-height: 1; }
+.h-btn:hover { background: color-mix(in srgb, currentColor 18%, transparent); }
+.h-pin[aria-pressed="true"] { color: var(--marker); }
+.history-foot { padding: 4px 10px 2px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--rule); margin-top: 4px; }
+/* the conditions in effect, each one taken off with its ×; what narrows to a place is told from a switch */
+.conds { display: flex; flex-wrap: wrap; gap: 6px; margin: -2px 0 10px; }
+.cond { display: inline-flex; align-items: center; gap: 4px; padding: 1px 2px 1px 10px; font-size: 13px;
+  background: color-mix(in srgb, var(--blue) 10%, var(--surface)); border: 1px solid color-mix(in srgb, var(--blue) 40%, var(--rule));
+  border-radius: 6px; max-width: 100%; }
+.cond small { color: var(--muted); }
+.cond > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cond button { flex: none; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: transparent;
+  color: var(--muted); cursor: pointer; }
+.cond button:hover { background: var(--rule); color: var(--ink); }
+.search-opts label.off { opacity: .55; cursor: not-allowed; }
+.opt-off { margin-left: -14px; font-size: 12px; }
+/* two-way switches: the list's order, and the pane's text or page */
+.seg-group { display: inline-flex; border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
+.seg-group .seg { padding: 2px 10px; font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 0; cursor: pointer; }
+.seg-group .seg + .seg { border-left: 1px solid var(--rule); }
+.seg-group .seg[aria-pressed="true"] { color: var(--surface); background: var(--blue); }
+.seg-group .seg:disabled { color: var(--muted); cursor: not-allowed; }
+/* the keys, in a box over the page until Esc or a click elsewhere */
+.keys-pop { position: fixed; top: 72px; right: 24px; z-index: 20; max-width: min(560px, calc(100vw - 48px)); max-height: calc(100vh - 96px);
+  overflow: auto; padding: 12px 16px; background: var(--surface); border: 1px solid var(--rule); border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .25); font-size: 13px; }
+.keys-pop table { border-collapse: collapse; }
+.keys-pop th { padding: 3px 14px 3px 0; text-align: left; white-space: nowrap; font-weight: 700; vertical-align: top; }
+.keys-pop td { padding: 3px 0; color: var(--muted); }
 .search-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 20px; margin: 0 0 14px; font-size: 13px;
   color: var(--muted); }
 .search-opts label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
@@ -1545,7 +1873,28 @@ html { scrollbar-gutter: stable; }
 .result { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 16px; padding: 12px 16px; cursor: pointer; }
 .result + .result { border-top: 1px solid var(--rule); }
 .result:hover { background: color-mix(in srgb, var(--bg) 55%, transparent); }
-.result.active { background: color-mix(in srgb, var(--blue) 14%, transparent); }
+/* the chosen row: a bar at its edge and a stronger ground, both in the link colour of either theme */
+.result.active { background: color-mix(in srgb, var(--blue) 24%, var(--surface)); box-shadow: inset 5px 0 0 var(--blue); }
+.results:focus { outline: none; }
+.results:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.results:focus-visible .result.active { box-shadow: inset 5px 0 0 var(--blue), inset 0 0 0 1px var(--blue); }
+/* grouped by file: a row for each file, its hits under it */
+.result.file-row { padding: 9px 16px 8px 10px; gap: 1px; }
+.result.file-row + .result.file-row, .result.hit-row + .result.file-row, .result.more-row + .result.file-row { border-top: 1px solid var(--rule); }
+.result.hit-row, .result.more-row { padding: 7px 16px 8px 38px; border-top: 0; }
+.result.hit-row + .result.hit-row, .result.hit-row + .result.more-row { border-top: 1px dashed color-mix(in srgb, var(--rule) 70%, transparent); }
+.r-file { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.r-file .r-name { max-width: none; flex: 0 1 auto; min-width: 0; }
+.r-disc { flex: none; width: 18px; height: 18px; display: grid; place-items: center; }
+.r-disc::before { content: ""; width: 6px; height: 6px; border: solid var(--muted); border-width: 0 2px 2px 0;
+  transform: rotate(-45deg); transition: transform .15s; }
+.file-row[aria-expanded="true"] .r-disc::before { transform: rotate(45deg); }
+.r-count { flex: none; padding: 0 8px; border-radius: 999px; font-size: 12px; font-weight: 700; color: var(--ink);
+  background: var(--term); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.r-file .r-where { flex: 1 1 0; }
+.r-sub { padding-left: 26px; }
+.r-best { margin: 2px 0 0 26px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 13px; }
+.more-row { color: var(--blue); font-size: 13px; }
 .r-head { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
 .r-name { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
 .r-where { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 13px; }
@@ -1564,6 +1913,16 @@ html { scrollbar-gutter: stable; }
 .collect-count { font-weight: 700; }
 .collect-bar input { flex: 1; min-width: 160px; max-width: 360px; padding: 5px 10px; font: inherit; color: var(--ink);
   background: var(--bg); border: 1px solid var(--rule); border-radius: 6px; }
+.collect-count { margin-left: 0; font-size: 14px; }
+.collect-count::after { content: " ▸"; }
+.collect-count[aria-expanded="true"]::after { content: " ▾"; }
+.collect-items { flex-basis: 100%; max-height: 40vh; overflow: auto; margin: 0; padding: 0; list-style: none;
+  border-top: 1px solid var(--rule); }
+.collect-items li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 10px; padding: 5px 2px; }
+.collect-items li + li { border-top: 1px solid color-mix(in srgb, var(--rule) 60%, transparent); }
+.collect-items b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collect-items small { grid-column: 1; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.collect-items button { grid-row: 1 / span 2; grid-column: 2; }
 .r-collected { display: none; flex: none; white-space: nowrap; color: var(--blue); font-size: 12px; font-weight: 700; }
 .result.collected .r-collected { display: inline; }
 /* results on the left, the chosen one's text on the right: leafing through needs no window */
@@ -1572,15 +1931,36 @@ html { scrollbar-gutter: stable; }
 .preview { position: sticky; top: 8px; max-height: calc(100vh - 16px); overflow: auto; padding: 0 18px 18px;
   background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; }
 .preview:empty { display: none; }
-.pv-head { position: sticky; top: 0; z-index: 1; margin: 0 -18px; padding: 14px 18px 12px; background: var(--surface);
+.pv-head { position: sticky; top: 0; z-index: 2; margin: 0 -18px; padding: 10px 18px 10px; background: var(--surface);
   border-bottom: 1px solid var(--rule); }
-.pv-name { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
-.pv-where { margin: 2px 0 0; color: var(--ink); font-size: 13px; }
-.pv-path { margin: 2px 0 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; color: var(--muted);
-  font-size: 12px; overflow-wrap: anywhere; }
-.pv-path-ops { display: inline-flex; gap: 2px; }
-.pv-path-ops .btn.quiet { min-height: 24px; padding: 2px 6px; font-size: 12px; }  /* 24px: the smallest easy target */
-.pv-ops { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+/* three lines: the file and the place in it, its path, then what to do */
+.pv-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.pv-name { flex: 0 1 auto; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; }
+.pv-where { flex: 1 1 0; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-size: 13px; }
+.pv-path { margin: 1px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.pv-ops { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.pv-ops .seg-group { margin-left: auto; }
+/* "…": what is used now and then, in a menu */
+.menu-wrap { position: relative; display: inline-flex; }
+.menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 6; min-width: 15em; margin: 0; padding: 4px; list-style: none;
+  background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; box-shadow: 0 6px 18px rgba(0, 0, 0, .18); }
+.menu button { display: flex; justify-content: space-between; gap: 16px; width: 100%; padding: 5px 10px; font: inherit; font-size: 13px;
+  color: var(--ink); text-align: left; background: none; border: 0; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.menu button:hover, .menu button:focus { background: var(--blue); color: var(--surface); outline: none; }
+.menu kbd { font: inherit; font-size: 12px; opacity: .7; }
+/* the terms in the pane, stepped through with F3: where the one shown is, and of how many */
+.pv-find { display: inline-flex; align-items: center; gap: 2px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.pv-find .btn.quiet { min-width: 24px; min-height: 24px; padding: 0 4px; }
+mark.cur { outline: 2px solid var(--blue); outline-offset: 1px; background: var(--marker); color: #1b2430; }
+/* a file chosen: every hit in it, one line each */
+.pv-hits { margin: 10px 0 0; padding: 0; list-style: none; }
+.pv-hits button { display: grid; grid-template-columns: 5.5em minmax(0, 1fr); gap: 10px; width: 100%; padding: 5px 8px; font: inherit;
+  font-size: 13px; text-align: left; color: var(--ink); background: none; border: 0; border-radius: 4px; cursor: pointer; }
+.pv-hits button:hover { background: color-mix(in srgb, var(--blue) 12%, transparent); }
+.pv-hits li + li button { border-top: 1px solid color-mix(in srgb, var(--rule) 60%, transparent); }
+.pv-loc { color: var(--blue); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-snip { overflow-wrap: anywhere; }
+.pv-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
 .pv-sec { margin: 16px 0 0; color: var(--muted); }
 .pv-sec h3 { margin: 0 0 4px; font-size: 13px; }
 .pv-sec.current { color: var(--ink); padding: 8px 12px; margin-left: -12px; margin-right: -12px;
@@ -1590,12 +1970,7 @@ html { scrollbar-gutter: stable; }
 .pv-text p.pv-hit { margin: 2px -8px 6px; padding: 3px 8px; border-radius: 4px;
   background: color-mix(in srgb, var(--blue) 30%, transparent); box-shadow: inset 3px 0 0 var(--blue); }
 .pv-loading { color: var(--muted); margin: 16px 0 0; overflow-wrap: anywhere; }
-/* text or page: a two-way switch at the end of the actions */
-.pv-mode { display: inline-flex; margin-left: auto; border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
-.pv-mode .seg { padding: 4px 12px; font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 0; cursor: pointer; }
-.pv-mode .seg + .seg { border-left: 1px solid var(--rule); }
-.pv-mode .seg[aria-pressed="true"] { color: var(--surface); background: var(--blue); }
-.pv-mode .seg:disabled { color: var(--muted); cursor: not-allowed; }
+.pv-mode .seg { padding: 4px 12px; }
 .pv-page .btn { margin-top: 10px; }
 .pv-img { display: block; width: 100%; height: auto; margin: 16px 0 0; background: #fff; border: 1px solid var(--rule);
   border-radius: 4px; cursor: zoom-in; }
@@ -1609,9 +1984,21 @@ html { scrollbar-gutter: stable; }
 .chip-btn:hover { border-color: var(--muted); }
 .chip-btn[aria-pressed="true"] { color: var(--surface); background: var(--blue); border-color: var(--blue); }
 .chip-btn[aria-pressed="true"] small { color: inherit; }
+/* a folder to go down into is not a switch: square, with the folder's mark and an arrow */
+.chip-btn.go { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 6px; border-style: dashed; }
+.chip-btn.go::after { content: "›"; color: var(--muted); }
 .search-note span { display: block; }
-/* too narrow for two columns: a pane below thirty results is never seen, so Enter's reading page stands in */
-@media (max-width: 900px) { .search-body { grid-template-columns: minmax(0, 1fr); } .preview { display: none; } }
+/* a search that found nothing: the ways to loosen it, each one a button with what it finds */
+.search-note .relax { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 4px; }
+.search-note .relax span { display: inline; }
+.relax .btn { padding: 3px 10px; font-size: 13px; }
+.relax small { color: var(--muted); }
+/* too narrow for two columns: the pane goes under the list */
+@media (max-width: 900px) {
+  .search-body { grid-template-columns: minmax(0, 1fr); }
+  .preview { position: static; max-height: 70vh; }
+  .search-body.fit { grid-template-rows: minmax(0, 2fr) minmax(0, 3fr); }
+}
 /* fitted to the window: the list and the pane scroll on their own, so the box above stays in view
    and the chosen section can be brought to the top of the pane (fitPanes sets the height) */
 .search-fit .wrap { padding-bottom: 16px; }
@@ -1770,6 +2157,8 @@ mark { color: inherit; background: var(--marker-soft); border-radius: 2px; }
 body.opening, body.opening * { cursor: progress; }
 #toast button { padding: 3px 10px; border: 1px solid currentColor; border-radius: 6px; background: transparent;
   color: inherit; cursor: pointer; }
+#toast.error { background: var(--warn); color: var(--surface); }  /* stays until closed: it says what did not happen */
+#toast button.toast-close { border-color: transparent; padding: 3px 8px; }
 dialog#confirm, dialog#settings { width: min(480px, 92vw); padding: 0; color: var(--ink); background: var(--surface);
   border: 1px solid var(--rule); border-radius: 10px; }
 dialog#settings { width: min(600px, 92vw); }
@@ -1792,7 +2181,7 @@ dialog#confirm::backdrop, dialog#settings::backdrop { background: rgba(0, 0, 0, 
 @media (prefers-reduced-motion: reduce) {
   /* still turning, slower: a mark that stands still cannot tell waiting from stopped */
   #toast .spinner, .search-meta .spinner { animation-duration: 1.6s; }
-  .bar > span, .disclose::before { transition: none; }
+  .bar > span, .disclose::before, .r-disc::before { transition: none; }
   .bar.scanning > span, .row-bar.scanning > span { animation: none; width: 100%; opacity: .5; }
   .row-bar > span { transition: none; }
 }
@@ -1905,6 +2294,8 @@ MANAGE_JS = r"""(() => {
     }
     return base(path);
   };
+  // a letter key, by its place on the keyboard (whatever the layout or Shift make of it) or by the letter
+  const letter = (e, x) => e.code === `Key${x.toUpperCase()}` || String(e.key).toLowerCase() === x;
   // a key pressed while a Japanese conversion is open (229: the key the IME took for itself)
   const composing = (e) => e.isComposing || e.keyCode === 229;
   // the two folders a file lies in: what tells hits apart in a list (the full path is the title)
@@ -1955,16 +2346,21 @@ MANAGE_JS = r"""(() => {
   // a time as month/day hour:minute, for when a folder searched once leaves the index
   const clock = (t) => { const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
     return `${d.getMonth() + 1}/${d.getDate()} ${two(d.getHours())}:${two(d.getMinutes())}`; };
-  const toast = (message, action) => {
+  // what went wrong stays until it is closed: it is read when one looks back, not only at once
+  const toast = (message, action, error = false) => {
     toastBox.replaceChildren(h("span", { text: message }));
+    toastBox.classList.toggle("error", error);
+    toastBox.setAttribute("role", error ? "alert" : "status");
     if (action) {
       toastBox.append(h("button", { type: "button", text: action.label, onclick: () => { toastBox.hidden = true; action.run(); } }));
     }
+    if (error) toastBox.append(h("button", { type: "button", class: "toast-close", text: "×", "aria-label": "閉じる", title: "閉じる",
+      onclick: () => { toastBox.hidden = true; } }));
     toastBox.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toastBox.hidden = true; }, action ? 8000 : 4000);
+    if (!error) toastTimer = setTimeout(() => { toastBox.hidden = true; }, action ? 8000 : 4000);
   };
-  const failed = (message) => (e) => toast(`${message}: ${reason(e)}`);
+  const failed = (message) => (e) => toast(`${message}: ${reason(e)}`, null, true);
   // opening a page or a file can take seconds (Word and PowerPoint are exported first): past a
   // moment, a turning mark says it is under way, until the toast that says how it went; a second
   // press meanwhile opens nothing twice
@@ -1974,6 +2370,8 @@ MANAGE_JS = r"""(() => {
   const OPENING_COUNT_FROM = 3;  // seconds: past them the toast counts the seconds, which shows it is not stuck
   const showOpening = (label) => {
     const text = h("span", { text: label });
+    toastBox.classList.remove("error");
+    toastBox.setAttribute("role", "status");
     toastBox.replaceChildren(h("span", { class: "spinner", "aria-hidden": "true" }), text);
     toastBox.hidden = false;
     clearTimeout(toastTimer);  // stays until the outcome replaces it
@@ -2261,9 +2659,23 @@ MANAGE_JS = r"""(() => {
   };
 
   const band = $("#band");
+  // built once and written into: made anew every second, its 中止 button would lose the keyboard
+  const bandParts = {
+    title: h("p", { class: "band-title" }),
+    count: h("span", { class: "band-count" }),
+    fill: h("span"),
+    pace: h("span"),
+    files: h("ul", { class: "band-files" }),
+  };
+  bandParts.bar = h("div", { class: "bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100" }, bandParts.fill);
+  band.append(h("div", { class: "band-top" }, bandParts.title, bandParts.count), bandParts.bar,
+    h("div", { class: "band-meta" }, bandParts.pace, h("button", { type: "button", class: "btn", text: "中止", onclick: () => stop() })),
+    bandParts.files);
+  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
   const renderBand = () => {
     const reader = readerOf();
-    if (!reader) { band.hidden = true; band.replaceChildren(); return; }
+    band.hidden = !reader;
+    if (!reader) return;
     const name = reader.current ? base(reader.current) : "フォルダ";
     const scanning = !reader.total;
     const pct = scanning ? 0 : Math.min(100, (reader.done / reader.total) * 100);
@@ -2277,20 +2689,17 @@ MANAGE_JS = r"""(() => {
       : `残り約 ${secondsLeft < 1 ? "1 秒" : duration(secondsLeft)}` + (perSecond ? `（${perSecond}）` : "");
     const next = reader.queued.length ? `次は ${reader.queued.map((q) => `「${base(q)}」`).join("、")}` : "";
     const slow = reader.reading.filter(([, s]) => s >= 5);
-    band.hidden = false;
-    put(band,
-      h("div", { class: "band-top" },
-        h("p", { class: "band-title", text: scanning ? `「${name}」の変更を確認しています` : `「${name}」を更新しています` }),
-        scanning ? null : h("span", { class: "band-count", text: `${fmt(reader.done)} / ${fmt(reader.total)} 件` })),
-      h("div", { class: `bar${scanning ? " scanning" : ""}`, role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100",
-        "aria-valuenow": scanning ? null : String(Math.round(pct)), "aria-label": `「${name}」の更新` },
-        h("span", { style: scanning ? null : `width:${pct}%` })),
-      h("div", { class: "band-meta" },
-        h("span", { text: [pace, next].filter(Boolean).join("。") }),
-        h("button", { type: "button", class: "btn", text: "中止", onclick: stop })),
-      slow.length ? h("ul", { class: "band-files" }, slow.map(([p, s]) => h("li", { class: s >= 60 ? "slow" : null,
-        text: `${base(p)} を読み込み中（${duration(s)}）${s >= 60 ? "。3 分を超えたファイルは読み飛ばし、読めないファイルとして記録します" : ""}` }))) : null,
-    );
+    setText(bandParts.title, scanning ? `「${name}」の変更を確認しています` : `「${name}」を更新しています`);
+    setText(bandParts.count, scanning ? "" : `${fmt(reader.done)} / ${fmt(reader.total)} 件`);
+    bandParts.bar.classList.toggle("scanning", scanning);
+    bandParts.bar.setAttribute("aria-label", `「${name}」の更新`);
+    if (scanning) bandParts.bar.removeAttribute("aria-valuenow");
+    else bandParts.bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+    bandParts.fill.style.width = scanning ? "" : `${pct}%`;
+    setText(bandParts.pace, [pace, next].filter(Boolean).join("。"));
+    bandParts.files.hidden = !slow.length;
+    put(bandParts.files, slow.map(([p, s]) => h("li", { class: s >= 60 ? "slow" : null,
+      text: `${base(p)} を読み込み中（${duration(s)}）${s >= 60 ? "。3 分を超えたファイルは読み飛ばし、読めないファイルとして記録します" : ""}` })));
   };
 
   const detailsOf = (root, parts) => {
@@ -2431,7 +2840,7 @@ MANAGE_JS = r"""(() => {
       root.errors ? h("span", { class: "bad", text: `読めない ${fmt(root.errors)} 件` }) : null,
       root.partly ? h("span", { class: "bad", text: `一部読めない ${fmt(root.partly)} 件`,
         title: "文字のない（スキャンした）ページがあり、そのページは検索で見つかりません" }) : null,
-      h("span", { text: `最終更新 ${ago(root.synced_at, data.now)}` }),
+      h("span", { text: root.synced_at ? `最終更新 ${ago(root.synced_at, data.now)}` : "まだ読み込んでいません" }),
       root.excludes.length ? h("span", { text: `除外 ${root.excludes.length} 件` }) : null,
       root.once_until ? h("span", { class: "once" }, h("span", { text: `一時: ${clock(root.once_until)} にインデックスから外れます`,
           title: "一度だけ探すつもりで読んだフォルダです（search --once）。この時刻を過ぎると外れます。元のファイルはそのままです" }),
@@ -2520,7 +2929,7 @@ MANAGE_JS = r"""(() => {
     for (const path of query ? data.pending.filter((p) => fuzzy(query, p)) : data.pending) {
       order.push(h("li", { class: "folder" }, h("div", { class: "row" }, h("span"),
         h("div", { class: "ident" }, h("span", { class: "name", text: base(path) }),
-          h("div", { class: "facts" }, h("span", { text: "未更新" }), h("span", { class: "where", text: shortPath(path) }))),
+          h("div", { class: "facts" }, h("span", { text: "まだ読み込んでいません" }), h("span", { class: "where", text: shortPath(path) }))),
         h("div", { class: "pill-cell" }, h("span", { class: "pill queued", text: "順番待ち" })), h("span"))));
     }
     for (const key of rows.keys()) if (!keep.has(key)) rows.delete(key);
@@ -2732,8 +3141,8 @@ MANAGE_JS = r"""(() => {
       toast("地図を保存しました");
     }).catch((e) => {
       const message = reason(e);
-      if (/ほかで変更/.test(message)) toast(message, { label: "読み込み直す", run: () => loadMap(true) });
-      else toast(`保存できませんでした: ${message}`);
+      if (/ほかで変更/.test(message)) toast(message, { label: "読み込み直す", run: () => loadMap(true) }, true);
+      else toast(`保存できませんでした: ${message}`, null, true);
     });
   };
   const addMapRow = () => {
@@ -2767,6 +3176,7 @@ MANAGE_JS = r"""(() => {
   // ---- search: the index the agent searches, for a person
   const q = $("#q");
   const scopeSel = $("#scope");
+  const resultsEl = $("#results");
   const switches = { all: $("#opt-all"), name: $("#opt-name"), regex: $("#opt-regex"), variants: $("#opt-variants") };
   let searchSeq = 0;
   let results = null;  // the last answer: {hits, terms, facets, ...} or {error}
@@ -2778,7 +3188,7 @@ MANAGE_JS = r"""(() => {
   let place = null;
   const queryKey = () => JSON.stringify([q.value.trim(), scopeSel.value, withinPath, switches.all.checked, switches.name.checked,
     switches.regex.checked, switches.variants.checked]);
-  let activeHit = 0;
+  let activeHit = 0;  // the hit chosen, or the best hit of the file chosen: what the keys act on
   let searchTimer = 0;
   let facet = { kind: "", ext: "", folder: "" };  // narrowing chosen among the hits
   let previewSeq = 0;
@@ -2786,22 +3196,39 @@ MANAGE_JS = r"""(() => {
   const fillScopes = () => api.search_scopes().then((s) => {
     const keep = scopeSel.value;
     scopeRoots = s.roots;
-    put(scopeSel, h("option", { value: "", text: "すべてのフォルダ" }),
+    put(scopeSel, h("option", { value: "", text: "範囲: すべてのフォルダ" }),
       s.kinds.length ? h("optgroup", { label: "地図の種類" },
         s.kinds.map((k) => h("option", { value: `kind:${k.kind}`, text: `${k.kind}（地図の ${k.folders} フォルダ）` }))) : null,
       h("optgroup", { label: "フォルダ" }, s.roots.map((r) => h("option", { value: r.path, text: r.name, title: r.path }))));
     if ([...scopeSel.options].some((o) => o.value === keep)) scopeSel.value = keep;
     showPlace();
+    renderConds();
   }).catch(() => {});
-  // text with every term marked, case ignored
+  // text with every term marked as the index matches it: letter case and full- or half-width
+  // forms aside (NFKC, as ``fold``). A letter is folded with the sound marks after it, so a
+  // half-width ｶﾞ is found by ガ; positions are counted in characters, as ``marked`` counts them
+  const JOINS = /[̀-゙゚ͯﾞﾟ]/;
   const markTerms = (text, terms) => {
-    const low = String(text).toLowerCase();
-    const on = new Array(low.length).fill(false);
-    for (const t of terms) {
-      const f = String(t).toLowerCase();
-      for (let i = f ? low.indexOf(f) : -1; i !== -1; i = low.indexOf(f, i + 1)) on.fill(true, i, i + f.length);
+    const chars = [...String(text)];
+    let folded = "";
+    const from = [], to = [];  // for each unit of ``folded``: the first and last character it came from
+    for (let i = 0; i < chars.length;) {
+      let j = i + 1;
+      while (j < chars.length && JOINS.test(chars[j])) j++;
+      const piece = fold(chars.slice(i, j).join(""));
+      for (let k = 0; k < piece.length; k++) { from.push(i); to.push(j - 1); }
+      folded += piece;
+      i = j;
     }
-    return marked(String(text), on.flatMap((x, i) => (x ? [i] : [])));
+    const on = new Array(chars.length).fill(false);
+    for (const t of terms) {
+      const f = fold(t);
+      if (!f) continue;
+      for (let at = folded.indexOf(f); at !== -1; at = folded.indexOf(f, at + 1)) {
+        for (let c = from[at]; c <= to[at + f.length - 1]; c++) on[c] = true;
+      }
+    }
+    return marked(chars.join(""), on.flatMap((x, i) => (x ? [i] : [])));
   };
   // shown only past a moment, so a quick search does not flash it
   let busyTimer = 0;
@@ -2814,15 +3241,42 @@ MANAGE_JS = r"""(() => {
     const mark = (x) => {
       $("#search-bar-box").classList.toggle("busy", x);
       for (const id of ["#search-body", "#facets", "#search-note"]) $(id).classList.toggle("stale", x);
-      $("#results").setAttribute("aria-busy", String(x));
+      resultsEl.setAttribute("aria-busy", String(x));
     };
     if (on) busyTimer = setTimeout(() => mark(true), 300);
     else mark(false);
   };
   const allTerms = () => (results ? [...(results.terms || []), ...(results.variants || [])] : []);
+  // the search as the box, the scope, the place and the switches hold it: what history keeps
+  const searchState = () => ({
+    text: q.value.trim(), scope: scopeSel.value,
+    scope_name: scopeSel.value && scopeSel.selectedOptions[0] ? scopeSel.selectedOptions[0].text : "",
+    within: withinPath, within_shown: withinPath ? (place && place.shown) || base(withinPath) : "",
+    within_file: Boolean(withinPath && place && place.file),
+    all: switches.all.checked, name: switches.name.checked, regex: switches.regex.checked, variants: switches.variants.checked,
+    facet: { ...facet },
+  });
+  // a search settled (no other typed after it for a moment): its count is read aloud, it is kept
+  // in the history when it found something, and when it found nothing the ways out are counted
+  let settleTimer = 0;
+  const took = (ms) => `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} 秒`;
+  const settled = (mine) => {
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      if (mine !== searchSeq || !results) return;
+      $("#search-live").textContent = results.error ? results.error : results.total
+        ? `${fmt(results.total)} ${switches.name.checked ? "件" : "か所"}見つかりました` : "見つかりません";
+      if (results.error) return;
+      if (results.total) rememberSoon();
+      else askRelax(mine);
+    }, 700);
+  };
   const runSearch = (keepFacet) => {
     clearTimeout(searchTimer);
+    clearTimeout(rememberTimer);
     if (!keepFacet) facet = { kind: "", ext: "", folder: "" };
+    syncSwitches();
+    renderConds();
     const text = q.value.trim();
     const mine = ++searchSeq;  // an answer to an older query is dropped
     const key = queryKey();
@@ -2842,24 +3296,46 @@ MANAGE_JS = r"""(() => {
     searching = true;
     api.search({ text, scope: scopeSel.value, within: withinPath, all: switches.all.checked, name: switches.name.checked,
       regex: switches.regex.checked, variants: switches.variants.checked, facet, seq: mine })
-      .then((r) => { if (mine === searchSeq) { busy(false); searching = false; results = r; place = r.within || null; showPlace(); shownFor = key; activeHit = 0; visible = firstShown(r); renderResults(); } })
-      .catch((e) => { if (mine === searchSeq) { busy(false); searching = false; results = { error: reason(e), hits: [] }; shownFor = key; renderResults(); } });
+      .then((r) => {
+        if (mine !== searchSeq) return;
+        busy(false); searching = false; results = r; place = r.within || null; showPlace(); shownFor = key;
+        newResults(); renderResults(); renderConds(); settled(mine);
+      })
+      .catch((e) => {
+        if (mine !== searchSeq) return;
+        busy(false); searching = false; results = { error: reason(e), hits: [] }; shownFor = key; newResults(); renderResults(); settled(mine);
+      });
   };
-  const viewHits = (numbers) => opening("読み取り画面を作っています…（Word・PowerPoint は数秒かかることがあります）",
+  // a search put back as a whole (from the history) or in part (a way out of finding nothing)
+  const applyState = (s) => {
+    if ("text" in s) q.value = s.text;
+    if ("scope" in s) scopeSel.value = [...scopeSel.options].some((o) => o.value === s.scope) ? s.scope : "";
+    if ("within" in s) {
+      withinPath = s.within || "";
+      place = withinPath ? { path: withinPath, file: Boolean(s.within_file), shown: s.within_shown || base(withinPath), trail: [] } : null;
+    }
+    for (const k of ["all", "name", "regex", "variants"]) if (k in s) switches[k].checked = Boolean(s[k]);
+    if ("facet" in s) facet = { kind: "", ext: "", folder: "", ...(s.facet || {}) };
+    closePlaces();
+    showPlace();
+    showMore();
+    runSearch(true);
+  };
+  const viewHits = (numbers) => { remember(); return opening("読み取り画面を作っています…（Word・PowerPoint は数秒かかることがあります）",
     () => api.open_hits(numbers, q.value.trim())
       .then(() => toast("読み取り画面で開きました"))
-      .catch(failed("読み取り画面で開けませんでした")));
-  const openFile = (n, more = null) => opening("ファイルを開いています…", () => api.open_file(n, more)
-    .then(() => toast("ファイルを開きました"))
-    .catch(failed("ファイルを開けませんでした")));
+      .catch(failed("読み取り画面で開けませんでした"))); };
+  const openFile = (n, more = null, said = "ファイルを開きました") => { remember(); return opening("ファイルを開いています…", () => api.open_file(n, more)
+    .then(() => toast(said))
+    .catch(failed("ファイルを開けませんでした"))); };
   const citation = (hit) => {
     const name = citeName(hit.path);
     const section = hit.crumb || (hit.title !== name ? hit.title : "");
     return `${name}${section ? `「${section}」` : ""}${hit.location ? ` ${hit.location}` : ""}`;
   };
-  const copyCitation = (hit) => api.copy(citation(hit))
+  const copyCitation = (hit) => { remember(); return api.copy(citation(hit))
     .then(() => toast(`出典をコピーしました: ${citation(hit)}`))
-    .catch(failed("コピーできませんでした"));
+    .catch(failed("コピーできませんでした")); };
   // all the words were asked for, and some are not here but further on in the same section:
   // where, with the words around them, so the reader can tell whether the two belong together
   // the section's other pages that match too, folded into the hit so one section does not fill
@@ -2917,6 +3393,146 @@ MANAGE_JS = r"""(() => {
   };
   let searchAfterUpdate = false;  // the search to run again once the folders asked for are read
 
+  // ---- the history of searches: kept beside the index; the empty box lists it (↓ or a click)
+  const historyList = $("#history-list");
+  let historyShown = [];
+  let historyAt = -1;
+  let rememberTimer = 0;
+  // kept when it found something and was looked at: an action on a hit, Enter, or a moment's pause
+  const remember = () => {
+    clearTimeout(rememberTimer);
+    const s = searchState();
+    if (!s.text || !results || results.error || queryKey() !== shownFor) return;
+    api.remember_search(s).catch(() => {});
+  };
+  const rememberSoon = () => { clearTimeout(rememberTimer); rememberTimer = setTimeout(remember, 2500); };
+  const historyOpen = () => !historyList.hidden;
+  const conditionsOf = (e) => [e.scope ? e.scope_name || base(e.scope) : "", e.within ? e.within_shown || base(e.within) : "",
+    e.facet.kind, e.facet.ext, e.facet.folder, e.all ? "すべての語" : "", e.name ? "ファイル名" : "", e.regex ? "正規表現" : ""]
+    .filter(Boolean).join("・");
+  const markHistory = () => {
+    [...historyList.querySelectorAll(".place-opt")].forEach((li, i) => {
+      li.setAttribute("aria-selected", String(i === historyAt));
+      if (i === historyAt) li.scrollIntoView({ block: "nearest" });
+    });
+    if (historyAt >= 0) q.setAttribute("aria-activedescendant", `hist-${historyAt}`);
+    else q.removeAttribute("aria-activedescendant");
+  };
+  const renderHistory = () => {
+    put(historyList, historyShown.map((e, i) => h("li", {
+      role: "option", id: `hist-${i}`, class: "place-opt", "aria-selected": String(i === historyAt),
+      title: conditionsOf(e) ? `${e.text}（${conditionsOf(e)}）` : e.text,
+      onmousedown: (ev) => { if (ev.target.closest(".h-btn")) return; ev.preventDefault(); restoreHistory(e); } },
+      h("button", { type: "button", class: "h-btn h-pin", tabindex: "-1", "aria-pressed": String(e.pinned),
+        "aria-label": e.pinned ? "上に留めるのをやめる" : "上に留める", title: e.pinned ? "上に留めるのをやめる（Ctrl+B）" : "上に留める（Ctrl+B）",
+        text: e.pinned ? "★" : "☆", onmousedown: (ev) => ev.preventDefault(), onclick: () => pinHistory(e) }),
+      h("span", { class: "h-text", text: e.text }),
+      conditionsOf(e) ? h("span", { class: "h-meta", text: conditionsOf(e) }) : null,
+      h("button", { type: "button", class: "h-btn", tabindex: "-1", "aria-label": "この検索を消す", title: "消す（Delete）", text: "×",
+        onmousedown: (ev) => ev.preventDefault(), onclick: () => forgetHistory(e) }))),
+      h("li", { class: "history-foot", "aria-hidden": "true", text: "Enter で探す・Delete で消す・Ctrl+B で上に留める" }));
+    markHistory();
+  };
+  const closeHistory = () => {
+    if (historyList.hidden) return false;
+    historyList.hidden = true;
+    historyAt = -1;
+    q.setAttribute("aria-expanded", "false");
+    q.setAttribute("aria-controls", "results");
+    pointAtLine();
+    return true;
+  };
+  const openHistory = () => api.history().then((r) => {
+    if (q.value.trim() || document.activeElement !== q || !r.items.length) return;
+    historyShown = r.items;
+    historyAt = -1;
+    historyList.hidden = false;
+    q.setAttribute("aria-expanded", "true");
+    q.setAttribute("aria-controls", "history-list");
+    renderHistory();
+  }).catch(() => {});
+  const restoreHistory = (e) => {
+    closeHistory();
+    if (e.scope && ![...scopeSel.options].some((o) => o.value === e.scope)) {
+      toast(`範囲「${e.scope_name || base(e.scope)}」がいまはないため、すべてのフォルダで探します`);
+    }
+    applyState(e);
+  };
+  const historyChanged = (r) => {
+    historyShown = r.items;
+    if (!r.items.length) { closeHistory(); return; }
+    historyAt = Math.min(historyAt, r.items.length - 1);
+    renderHistory();
+  };
+  const pinHistory = (e) => api.pin_search(e.id, !e.pinned).then(historyChanged).catch(failed("留められませんでした"));
+  const forgetHistory = (e) => api.forget_search(e.id).then(historyChanged).catch(failed("消せませんでした"));
+  q.addEventListener("keydown", (e) => {
+    if (composing(e)) return;  // Enter, the arrows and Escape belong to the conversion then
+    if (historyOpen()) {
+      const n = historyShown.length;
+      const at = historyShown[historyAt];
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        historyAt = historyAt < 0 ? (e.key === "ArrowDown" ? 0 : n - 1) : (historyAt + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+        markHistory();
+      } else if (e.key === "Enter" && at) restoreHistory(at);
+      else if (e.key === "Delete" && at) forgetHistory(at);
+      else if (letter(e, "b") && e.ctrlKey && at) pinHistory(at);
+      else if (e.key === "Escape") closeHistory();
+      else { if (e.key === "Tab") closeHistory(); return; }
+      e.preventDefault();
+      e.stopPropagation();  // not the list's keys as well
+      return;
+    }
+    if (e.key === "ArrowDown" && !q.value.trim()) { e.preventDefault(); e.stopPropagation(); openHistory(); }
+  });
+  q.addEventListener("click", () => { if (!q.value.trim()) openHistory(); });
+  q.addEventListener("blur", () => closeHistory());
+
+  // ---- the conditions in effect, as chips under the box: each one taken off by its ×
+  const QUERY_TOKEN = /(-?)"([^"]*)"|(\S+)/g;  // as search.parse_query reads the box
+  const leftOutWords = () => {
+    const out = [];
+    for (const m of q.value.matchAll(QUERY_TOKEN)) {
+      const minus = m[3] ? m[3].startsWith("-") && m[3].length > 1 : m[1] === "-";
+      const word = (m[3] ? (minus ? m[3].slice(1) : m[3]) : m[2]).trim();
+      if (minus && word) out.push({ word, at: m.index, length: m[0].length });
+    }
+    return out;
+  };
+  const flip = (box) => { box.checked = !box.checked; box.dispatchEvent(new Event("change")); };
+  const renderConds = () => {
+    const chips = [];
+    const scopeName = scopeSel.value && scopeSel.selectedOptions[0] ? scopeSel.selectedOptions[0].text : "";
+    if (scopeSel.value) chips.push(["範囲", scopeName, () => { scopeSel.value = ""; scopeSel.dispatchEvent(new Event("change")); }]);
+    if (withinPath) chips.push([place && place.file ? "ファイル" : "場所", (place && place.shown) || base(withinPath), () => goTo("")]);
+    for (const [k, label] of [["kind", "種類"], ["ext", "形式"], ["folder", "フォルダ"]]) {
+      if (facet[k]) chips.push([label, facet[k], () => { facet = { ...facet, [k]: "" }; runSearch(true); }]);
+    }
+    if (switches.all.checked) chips.push(["", "すべての語を含む", () => flip(switches.all)]);
+    if (switches.regex.checked) chips.push(["", "正規表現", () => flip(switches.regex)]);
+    if (switches.name.checked) chips.push(["", "ファイル名で探す", () => flip(switches.name)]);
+    for (const x of leftOutWords()) {
+      chips.push(["除外", x.word, () => {
+        const v = q.value;
+        q.value = `${v.slice(0, x.at)} ${v.slice(x.at + x.length)}`.replace(/\s+/g, " ").trim();
+        runSearch(true);
+      }]);
+    }
+    put($("#conds"), chips.map(([label, value, drop]) => h("span", { class: "cond" },
+      label ? h("small", { text: label }) : null, h("span", { text: value, title: value }),
+      h("button", { type: "button", text: "×", title: "この条件を外す", "aria-label": `${label ? `${label} ` : ""}${value} を外す`, onclick: drop }))));
+    $("#conds").hidden = !chips.length;
+  };
+  // the wordings are not searched by pattern or by name: the box says so, and cannot be ticked
+  const syncSwitches = () => {
+    const off = switches.regex.checked || switches.name.checked;
+    switches.variants.disabled = off;
+    $("#variants-label").classList.toggle("off", off);
+    $("#variants-off").hidden = !off;
+    for (const b of $("#order").querySelectorAll(".seg")) b.disabled = switches.name.checked;
+    $("#order").title = switches.name.checked ? "ファイル名で探すときは、1 ファイルが 1 件です" : "";
+  };
+
   // narrowing buttons: the hits by kind in the map, by format and by folder, with their counts
   // The folder is not among them: a folder is gone down into (see goTo), and is then what is
   // searched, so its hits are all counted and none is left out for being past the ones listed.
@@ -2941,8 +3557,8 @@ MANAGE_JS = r"""(() => {
       if (top.length) {
         rows.push(h("div", { class: "facet", role: "group", "aria-label": "下のフォルダ" },
           h("span", { class: "facet-label", text: withinPath ? "この下のフォルダ" : "フォルダ" }),
-          top.map((x) => h("button", { type: "button", class: "chip-btn", title: `${x.path} の中だけを探す`, onclick: () => goTo(x.path) },
-            x.name, h("small", { text: ` ${fmt(x.count)}` }))),
+          top.map((x) => h("button", { type: "button", class: "chip-btn go", title: `${x.path} の中だけを探す`, onclick: () => goTo(x.path) },
+            placeIcon("folder"), x.name, h("small", { text: ` ${fmt(x.count)}` }))),
           others ? h("button", { type: "button", class: "link", text: `ほか ${fmt(others)} フォルダ`,
             title: "場所の欄に、フォルダがパスの一覧で並びます。名前の一部を打って探すこともできます", onclick: () => placeIn.focus() }) : null));
       }
@@ -2999,11 +3615,13 @@ MANAGE_JS = r"""(() => {
   const closePlaces = () => {
     placeSeq += 1;  // an answer still on its way is not shown
     clearTimeout(placeTimer);
+    const open = !placeList.hidden;
     placeItems = [];
     placeAt = -1;
     placeList.hidden = true;
     placeIn.setAttribute("aria-expanded", "false");
     placeIn.removeAttribute("aria-activedescendant");
+    return open;
   };
   const markPlace = () => {
     [...placeList.querySelectorAll(".place-opt")].forEach((li, i) => {
@@ -3091,7 +3709,7 @@ MANAGE_JS = r"""(() => {
   const setMode = (m) => {
     pvMode = m;
     api.preview_mode(m).catch(() => {});  // kept in the settings file for the next window
-    renderPreview();
+    renderPreview(true);
   };
 
   // the page as a picture: a PDF's own page, or a Word or PowerPoint file's once exported to
@@ -3104,7 +3722,7 @@ MANAGE_JS = r"""(() => {
       if (mine !== previewSeq || r.stale) return;
       if (r.src) {
         put(box, h("img", { class: "pv-img", src: r.src, alt: `${base(hit.path)} の ${r.page} ページ目`,
-          title: "クリックで該当箇所を詳しく見る", onclick: () => viewHits([hit.n]) }),
+          title: "クリックで読み取り画面を開く", onclick: () => viewHits([hit.n]) }),
           h("p", { class: "pv-cap", text: `${r.page} / ${r.pages} ページ${r.exported ? "（PDF に書き出したもの）" : ""}` }));
       } else if (r.convert) {
         const go = h("button", { type: "button", class: "btn", text: "ページの画像を作る" });
@@ -3123,25 +3741,56 @@ MANAGE_JS = r"""(() => {
 
   // ---- collected hits: kept beside the index across searches, shown together on one reading page
   let collectedIds = new Set();
+  let collectedItems = [];
+  const collectPanel = $("#collect-panel");
+  const collectCount = $("#collect-count");
   const markCollected = () => {
-    for (const li of $("#results").children) li.classList.toggle("collected", collectedIds.has(Number(li.dataset.chunk)));
+    for (const li of resultsEl.children) li.classList.toggle("collected", collectedIds.has(Number(li.dataset.chunk)));
     const button = $("#pv-collect");
     const hit = results && results.hits ? results.hits[activeHit] : null;
     if (button && hit) {
       const has = collectedIds.has(hit.chunk_id);
       button.textContent = has ? "リストから外す" : "リストに入れる";
-      button.setAttribute("aria-pressed", String(has));
       button.title = has ? "調査リストから外します" : "この箇所を調査リストに入れます。検索を変えても残り、まとめて見られます";
     }
   };
+  const closeCollect = () => {
+    if (collectPanel.hidden) return false;
+    collectPanel.hidden = true;
+    collectCount.setAttribute("aria-expanded", "false");
+    return true;
+  };
+  // the list's items, each with the words it was found by, and the way to take it out
+  const renderCollected = () => put(collectPanel, collectedItems.map((it) => {
+    const name = base(it.path);
+    const heading = it.crumb || (it.title !== name ? it.title : "");
+    return h("li", {},
+      h("b", { text: name, title: it.path }),
+      h("small", { text: [heading, it.location, it.query ? `「${it.query}」で見つけた` : ""].filter(Boolean).join("　") }),
+      h("button", { type: "button", class: "btn quiet", text: "外す", "aria-label": `${name} ${it.location || heading} をリストから外す`,
+        onclick: () => api.uncollect(it.chunk_id).then((r) => { showCollected(r); collectCount.focus(); toast("調査リストから外しました"); })
+          .catch(failed("外せませんでした")) }));
+  }));
   const showCollected = (r) => {
     collectedIds = new Set(r.ids);
+    collectedItems = r.items || [];
     $("#collect-bar").hidden = !r.count;
-    $("#collect-count").textContent = `調査リスト ${fmt(r.count)} 件`;
+    collectCount.textContent = `調査リスト ${fmt(r.count)} 件`;
+    if (!r.count) closeCollect();
+    renderCollected();
     markCollected();
   };
+  collectCount.addEventListener("click", () => {
+    const open = collectPanel.hidden;
+    collectPanel.hidden = !open;
+    collectCount.setAttribute("aria-expanded", String(open));
+  });
+  const copyCollected = () => api.copy(collectedItems.map(citation).join("\n"))
+    .then(() => toast(`出典を ${fmt(collectedItems.length)} 件コピーしました`))
+    .catch(failed("コピーできませんでした"));
   const toggleCollect = (hit) => {
     const has = collectedIds.has(hit.chunk_id);
+    if (!has) remember();
     (has ? api.uncollect(hit.chunk_id) : api.collect(hit.n))
       .then((r) => { showCollected(r); toast(has ? "調査リストから外しました" : "調査リストに入れました。検索を変えても残ります"); })
       .catch(failed(has ? "外せませんでした" : "リストに入れられませんでした"));
@@ -3154,35 +3803,145 @@ MANAGE_JS = r"""(() => {
   ready.then(() => api.collected()).then(showCollected).catch(() => {});
   ready.then(() => api.settings()).then((current) => { if (CITE_MODES.includes(current.cite_path)) citeMode = current.cite_path; }).catch(() => {});
 
-  // the pane beside the results: the chosen hit's section with those around it, or its page
-  const renderPreview = () => {
+  // ---- "…": a button and the menu it opens; the arrows move in it, Esc and Tab close it
+  let openMenu = null;  // {button, list} of the menu open
+  let menuCount = 0;
+  const closeMenu = (focusButton) => {
+    if (!openMenu) return false;
+    const m = openMenu;
+    openMenu = null;
+    m.list.hidden = true;
+    m.button.setAttribute("aria-expanded", "false");
+    if (focusButton && m.button.isConnected) m.button.focus();
+    return true;
+  };
+  const menuButton = (label, items) => {
+    const id = `menu-${++menuCount}`;
+    const button = h("button", { type: "button", class: "btn", text: "…", "aria-label": label, title: label,
+      "aria-haspopup": "menu", "aria-expanded": "false", "aria-controls": id });
+    const list = h("div", { class: "menu", role: "menu", id, "aria-label": label, hidden: true },
+      items.filter(Boolean).map(([text, run, keys, itemId]) => h("button", { type: "button", role: "menuitem", tabindex: "-1", id: itemId || null,
+        onclick: () => { closeMenu(true); run(); } }, h("span", { text }), keys ? h("kbd", { text: keys }) : null)));
+    const show = (at) => {
+      closeMenu(false);
+      openMenu = { button, list };
+      list.hidden = false;
+      button.setAttribute("aria-expanded", "true");
+      const all = list.querySelectorAll("[role=menuitem]");
+      (all[at < 0 ? all.length - 1 : at] || all[0]).focus();
+    };
+    button.addEventListener("click", () => (openMenu && openMenu.list === list ? closeMenu(true) : show(0)));
+    button.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      e.stopPropagation();
+      show(e.key === "ArrowDown" ? 0 : -1);
+    });
+    list.addEventListener("keydown", (e) => {
+      const all = [...list.querySelectorAll("[role=menuitem]")];
+      const at = all.indexOf(document.activeElement);
+      let next = null;
+      if (e.key === "ArrowDown") next = (at + 1) % all.length;
+      else if (e.key === "ArrowUp") next = (at + all.length - 1) % all.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = all.length - 1;
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeMenu(true); return; }
+      else if (e.key === "Tab") { closeMenu(false); return; }
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+      all[next].focus();
+    });
+    return h("span", { class: "menu-wrap" }, button, list);
+  };
+  document.addEventListener("mousedown", (e) => { if (openMenu && !e.target.closest(".menu-wrap")) closeMenu(false); });
+
+  // ---- the terms in the pane, gone through with Alt+↓ and Alt+↑ from the hit's line on (F3 is the
+  // browser's own and never reaches the page)
+  const finder = { el: null, count: null, marks: [], at: -1, start: 0 };
+  const finderBox = () => {
+    finder.count = h("span", {});
+    finder.el = h("span", { class: "pv-find", hidden: true, role: "group", "aria-label": "右の中の語" },
+      h("button", { type: "button", class: "btn quiet", text: "‹", "aria-label": "前の語（Alt+↑）", title: "前の語（Alt+↑）", onclick: () => findTerm(-1) }),
+      finder.count,
+      h("button", { type: "button", class: "btn quiet", text: "›", "aria-label": "次の語（Alt+↓）", title: "次の語（Alt+↓）", onclick: () => findTerm(1) }));
+    finder.marks = [];
+    finder.at = -1;
+    return finder.el;
+  };
+  const armFinder = (pane) => {
+    finder.marks = [...pane.querySelectorAll(".pv-text mark")];
+    finder.at = -1;
+    const line = pane.querySelector(".pv-hit");
+    const first = line ? finder.marks.findIndex((m) => line.contains(m) || (line.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING)) : 0;
+    finder.start = Math.max(0, first);
+    if (!finder.el) return;
+    finder.el.hidden = !finder.marks.length;
+    finder.count.textContent = finder.marks.length ? `語 ${fmt(finder.marks.length)} か所` : "";
+  };
+  const findTerm = (step) => {
     const pane = $("#preview");
-    const hit = results && results.hits ? results.hits[activeHit] : null;
-    if (!hit) { pane.replaceChildren(); return; }
+    if (!finder.marks.length || !finder.marks[0].isConnected) return;
+    if (finder.marks[finder.at]) finder.marks[finder.at].classList.remove("cur");
+    const n = finder.marks.length;
+    finder.at = finder.at < 0 ? (step > 0 ? finder.start : (finder.start + n - 1) % n) : (finder.at + step + n) % n;
+    const m = finder.marks[finder.at];
+    m.classList.add("cur");
+    finder.count.textContent = `${finder.at + 1} / ${n}`;
+    $("#search-live").textContent = `語 ${finder.at + 1} / ${n}`;
+    const head = pane.querySelector(".pv-head");
+    if (pane.scrollHeight > pane.clientHeight + 1) {
+      const above = head ? head.offsetHeight : 0;
+      pane.scrollTop += m.getBoundingClientRect().top - pane.getBoundingClientRect().top - above - (pane.clientHeight - above) / 3;
+    } else m.scrollIntoView({ block: "center" });
+  };
+  // Alt+PageDown / Alt+PageUp: the pane read on without leaving the list
+  const scrollPane = (dir) => {
+    const pane = $("#preview");
+    if (pane.scrollHeight > pane.clientHeight + 1) pane.scrollBy({ top: dir * pane.clientHeight * 0.85 });
+    else window.scrollBy({ top: dir * innerHeight * 0.85 });
+  };
+
+  // the file and the place, the path, then what to do: the primary action, opening the file,
+  // the rest in a menu, the terms' steps and the text-or-page switch
+  const pathLine = (hit) => h("p", { class: "pv-path", title: hit.path }, h("span", { text: `${hit.modified}　${shortPath(hit.path)}` }));
+
+  // the pane beside the results: the chosen hit's section with those around it, or its page; or,
+  // with a file's row chosen, every hit of the file one line each
+  let previewKey = "";
+  const renderPreview = (force) => {
+    const pane = $("#preview");
+    const line = lines[activeLine];
+    if (!results || !results.hits || !line) { pane.replaceChildren(); previewKey = ""; return; }
+    const key = line.kind === "hit" ? `h${line.i}` : `f${line.path}`;
+    if (key === previewKey && !force) return;
+    previewKey = key;
+    closeMenu(false);
+    if (line.kind !== "hit") { filePreview(pane, line.g); return; }
+    const hit = results.hits[line.i];
     clearTimeout(previewTimer);
     const mine = ++previewSeq;
-    const modes = h("div", { class: "pv-mode", role: "group", "aria-label": "右の表示" });
+    const modes = h("div", { class: "seg-group pv-mode", role: "group", "aria-label": "右の表示" });
     const head = h("header", { class: "pv-head" },
-      h("h2", { class: "pv-name", text: base(hit.path), title: hit.path }),
-      h("p", { class: "pv-where", text: [hit.crumb || "", hit.location].filter(Boolean).join("　") }),
+      h("div", { class: "pv-title" }, h("h2", { class: "pv-name", text: base(hit.path), title: hit.path }),
+        h("span", { class: "pv-where", text: [hit.crumb || "", hit.location].filter(Boolean).join("　"),
+          title: [hit.crumb || "", hit.location].filter(Boolean).join("　") })),
+      pathLine(hit),
       ...elsewhereLines(hit),
       moreButtons(hit),
-      // what acts on the file sits on its path's line, apart from what acts on the hit below
-      h("p", { class: "pv-path" },
-        h("span", { text: `${shortPath(hit.path)}　${hit.modified}`, title: hit.path }),
-        h("span", { class: "pv-path-ops" },
-          h("button", { type: "button", class: "btn quiet", text: "フォルダを開く", title: "エクスプローラーでこのファイルを選んで開きます",
-            onclick: () => reveal(hit.path) }),
-          h("button", { type: "button", class: "btn quiet", text: "パスをコピー", title: hit.path, onclick: () => copyPath(hit.path) }),
-          place && place.file ? null : h("button", { type: "button", class: "btn quiet", text: "このファイルの中だけを探す",
-            title: "探す範囲をこのファイルだけにします。語を変えても、やめるまでこのファイルの中を探します", onclick: () => goTo(hit.path) }))),
       hit.newer_version ? h("p", { class: "r-flag", text: `新しい版かもしれません: ${base(hit.newer_version)}` }) : null,
       h("div", { class: "pv-ops" },
-        hit.chunk_id ? h("button", { type: "button", class: "btn primary", text: "該当箇所を詳しく見る", title: "読み取り画面で、該当箇所に枠を付けて見ます（Enter）",
+        hit.chunk_id ? h("button", { type: "button", class: "btn primary", text: "読み取り画面", title: "読み取り画面で、該当箇所に枠を付けて見ます（Enter）",
           onclick: () => viewHits([hit.n]) }) : null,
-        h("button", { type: "button", class: "btn", text: "ファイルを開く", onclick: () => openFile(hit.n) }),
-        h("button", { type: "button", class: "btn", text: "出典をコピー", title: citation(hit), onclick: () => copyCitation(hit) }),
-        hit.chunk_id ? h("button", { type: "button", class: "btn", id: "pv-collect", onclick: () => toggleCollect(hit) }) : null,
+        h("button", { type: "button", class: "btn", text: "ファイルを開く", title: "ファイルをこの箇所で開きます（Ctrl+Enter）", onclick: () => openFile(hit.n) }),
+        menuButton("ほかの操作", [
+          ["フォルダを開く", () => reveal(hit.path)],
+          ["パスをコピー", () => copyPath(hit.path), "Ctrl+Alt+C"],
+          ["出典をコピー", () => copyCitation(hit), "Ctrl+Shift+C"],
+          hit.chunk_id ? ["リストに入れる", () => toggleCollect(hit), "", "pv-collect"] : null,
+          place && place.file ? null : ["このファイルの中だけを探す", () => goTo(hit.path)],
+        ]),
+        finderBox(),
         modes));
     put(pane, head, h("p", { class: "pv-loading", text: "読み込んでいます…" }));
     markCollected();
@@ -3201,7 +3960,7 @@ MANAGE_JS = r"""(() => {
       const heading = (sec) => sec.crumb || (sec.title !== base(hit.path) ? sec.title : "");
       // a section's text starts with its own heading: shown once, above it. [lines, how many
       // were dropped from the top], so the hit's line is still found by its place
-      const lines = (sec) => {
+      const secLines = (sec) => {
         const all = sec.body.split("\n");
         const own = heading(sec).split(" > ").pop().trim();
         return own && all[0].trim() === own ? [all.slice(1), 1] : [all, 0];
@@ -3209,7 +3968,7 @@ MANAGE_JS = r"""(() => {
       // the line the hit's snippet was cut from is marked, apart from the rest of its section:
       // in a long section it is what to read first, and the terms are marked everywhere
       const text = (sec) => {
-        const [shown, dropped] = lines(sec);
+        const [shown, dropped] = secLines(sec);
         const hitAt = sec.hit == null ? -1 : sec.hit - dropped;
         return shown.map((line, i) => h("p", i === hitAt ? { class: "pv-hit", title: "この結果の行" } : {},
           markTerms(line.split("\t").join("　｜　"), terms)));
@@ -3219,6 +3978,7 @@ MANAGE_JS = r"""(() => {
         h("div", { class: "pv-text" }, text(sec))))
         : [h("p", { class: "pv-loading", text: p.note || "この結果には本文がありません（ファイル名で見つけたもの）。ファイルを開いて見てください。" })];
       put(pane, head, body);
+      armFinder(pane);
       // the hit's line a third of the way down, with what leads up to it above; else its section's top
       const line = pane.querySelector(".pv-hit");
       const current = pane.querySelector(".pv-sec.current");
@@ -3228,14 +3988,170 @@ MANAGE_JS = r"""(() => {
       } else if (current) pane.scrollTop += current.getBoundingClientRect().top - pane.getBoundingClientRect().top - head.offsetHeight - 12;
     }).catch((e) => { if (mine === previewSeq) put(pane, head, h("p", { class: "pv-loading", text: `表示できませんでした: ${reason(e)}` })); }), 120);
   };
+  // a file's row chosen: each of its hits listed as one line, its place and the line it is on
+  const countOf = (g) => (results.file_counts || {})[g.path] || g.hits.length;
+  const filePreview = (pane, g) => {
+    previewSeq++;  // a hit's text still on its way is not drawn over this
+    clearTimeout(previewTimer);
+    const best = results.hits[g.hits[0]];
+    const terms = allTerms();
+    const n = countOf(g);
+    const withText = g.hits.filter((i) => results.hits[i].chunk_id).length;
+    const head = h("header", { class: "pv-head" },
+      h("div", { class: "pv-title" }, h("h2", { class: "pv-name", text: base(g.path), title: g.path }),
+        h("span", { class: "pv-where", text: `${fmt(n)} ${results.file_counts_all ? "か所" : "か所（一覧の中）"}` })),
+      pathLine(best),
+      h("div", { class: "pv-ops" },
+        withText ? h("button", { type: "button", class: "btn primary", text: "読み取り画面",
+          title: `このファイルの上から ${Math.min(VIEW_TOGETHER, withText)} か所を、読み取り画面にまとめて並べます（Enter）`, onclick: () => viewFile(g) }) : null,
+        h("button", { type: "button", class: "btn", text: "ファイルを開く", title: "いちばん当たりのよい箇所で開きます（Ctrl+Enter）", onclick: () => openFile(best.n) }),
+        menuButton("このファイルのほかの操作", [
+          ["フォルダを開く", () => reveal(g.path)],
+          ["パスをコピー", () => copyPath(g.path), "Ctrl+Alt+C"],
+          place && place.file ? null : ["このファイルの中だけを探す", () => goTo(g.path)],
+        ])));
+    const items = h("ol", { class: "pv-hits", "aria-label": "このファイルの当たり" }, g.hits.map((i) => {
+      const hit = results.hits[i];
+      return h("li", {}, h("button", { type: "button", title: [hit.crumb, hit.location].filter(Boolean).join("　"), onclick: () => showHit(i) },
+        h("span", { class: "pv-loc", text: hit.location || hit.crumb || "—" }),
+        h("span", { class: "pv-snip" }, markTerms(hit.snippet, terms.concat(hit.terms)))));
+    }));
+    const note = n > g.hits.length
+      ? h("p", { class: "pv-note", text: `一覧にあるのは、このファイルの ${fmt(n)} か所のうち当たりのよい ${fmt(g.hits.length)} か所です。` }) : null;
+    put(pane, head, items, note);
+    pane.scrollTop = 0;
+  };
 
-  const selectHit = (i, scroll) => {
-    activeHit = i;
-    [...$("#results").children].forEach((el, j) => { el.classList.toggle("active", j === i); el.setAttribute("aria-selected", String(j === i)); });
-    const el = $("#results").children[i];
-    if (el && scroll) el.scrollIntoView({ block: "nearest" });
+  // ---- the list: grouped by file (a row for each file, its hits under it), or every hit in rank order
+  const OPEN_FIRST = 3;   // files shown open when the hits come; the rest show their best line
+  const PER_FILE = 3;     // a file's hits shown before its "あと N か所"
+  const FILES_STEP = 20;  // files listed at first, and added by "show more"
+  let order = "file";
+  let groups = [];        // [{path, hits: [index into results.hits]}], in the order of each file's best hit
+  let groupOf = new Map();
+  const openFiles = new Set();
+  const fullFiles = new Set();  // files showing every one of their hits
+  let filesShown = FILES_STEP;
+  let lines = [];         // what the list shows, in order: {kind: "file" | "hit" | "more", path, i, g, el}
+  let activeLine = -1;
+  const grouped = () => order === "file" && !switches.name.checked;
+  const showOrder = () => { for (const b of $("#order").querySelectorAll(".seg")) b.setAttribute("aria-pressed", String(b.dataset.order === order)); };
+  ready.then(() => api.result_order()).then((o) => { order = o; showOrder(); if (results && !results.error) renderResults(); }).catch(() => {});
+  $("#order").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-order]");
+    if (!b || b.disabled || b.dataset.order === order) return;
+    order = b.dataset.order;
+    showOrder();
+    api.result_order(order).catch(() => {});
+    if (!results || results.error) return;
+    const hit = results.hits[activeHit];
+    if (hit && grouped()) { openFiles.add(hit.path); if (groupOf.get(hit.path).hits.indexOf(activeHit) >= PER_FILE) fullFiles.add(hit.path); }
+    if (!grouped() && activeHit >= visible) visible = Math.min(results.hits.length, activeHit + 1);
+    renderResults({ kind: "hit", i: activeHit, path: hit && hit.path });
+  });
+  const groupsOf = (hits) => {
+    const by = new Map();
+    hits.forEach((hit, i) => {
+      if (!by.has(hit.path)) by.set(hit.path, { path: hit.path, hits: [] });
+      by.get(hit.path).hits.push(i);
+    });
+    return by;
+  };
+  const newResults = () => {
+    activeHit = 0;
+    activeLine = -1;
+    previewKey = "";
+    visible = firstShown(results);
+    filesShown = FILES_STEP;
+    groupOf = groupsOf((results && results.hits) || []);
+    groups = [...groupOf.values()];
+    openFiles.clear();
+    fullFiles.clear();
+    groups.slice(0, OPEN_FIRST).forEach((g) => openFiles.add(g.path));
+  };
+  const buildLines = () => {
+    const out = [];
+    if (!grouped()) {
+      results.hits.slice(0, visible).forEach((hit, i) => out.push({ kind: "hit", i, path: hit.path, g: groupOf.get(hit.path) }));
+      return out;
+    }
+    for (const g of groups.slice(0, filesShown)) {
+      out.push({ kind: "file", path: g.path, g });
+      if (!openFiles.has(g.path)) continue;
+      const n = fullFiles.has(g.path) ? g.hits.length : Math.min(PER_FILE, g.hits.length);
+      g.hits.slice(0, n).forEach((i) => out.push({ kind: "hit", i, path: g.path, g }));
+      if (n < g.hits.length) out.push({ kind: "more", path: g.path, g, left: g.hits.length - n });
+    }
+    return out;
+  };
+  // the line to choose again after the list is drawn anew: the same one, else its file's row
+  const findLine = (want) => {
+    if (!want) return -1;
+    let k = lines.findIndex((l) => l.kind === want.kind && (want.kind === "hit" ? l.i === want.i : l.path === want.path));
+    if (k === -1 && want.kind === "more") k = lines.findIndex((l) => l.kind === "hit" && l.path === want.path && l.i === want.i);
+    if (k === -1) k = lines.findIndex((l) => l.kind === "file" && l.path === want.path);
+    return k;
+  };
+  // the list's chosen row is told to assistive technology from the box and from the list itself
+  const pointAtLine = () => {
+    const line = lines[activeLine];
+    if (line && line.el) {
+      if (!historyOpen()) q.setAttribute("aria-activedescendant", line.el.id);
+      resultsEl.setAttribute("aria-activedescendant", line.el.id);
+    } else {
+      if (!historyOpen()) q.removeAttribute("aria-activedescendant");
+      resultsEl.removeAttribute("aria-activedescendant");
+    }
+  };
+  const selectLine = (k, scroll = true) => {
+    if (!lines.length) { activeLine = -1; pointAtLine(); renderPreview(); return; }
+    activeLine = Math.max(0, Math.min(lines.length - 1, k));
+    const line = lines[activeLine];
+    activeHit = line.kind === "hit" ? line.i : line.g.hits[0];
+    lines.forEach((l, j) => { l.el.classList.toggle("active", j === activeLine); l.el.setAttribute("aria-selected", String(j === activeLine)); });
+    pointAtLine();
+    if (scroll) line.el.scrollIntoView({ block: "nearest" });
     renderPreview();
   };
+  const viewFile = (g) => {
+    const numbers = g.hits.map((i) => results.hits[i]).filter((x) => x.chunk_id).slice(0, VIEW_TOGETHER).map((x) => x.n);
+    if (numbers.length) viewHits(numbers); else openFile(results.hits[g.hits[0]].n);
+  };
+  // Enter on a row (Ctrl+Enter: the file at the spot); a row of hits not shown yet shows them
+  const lineAction = (line, toFile) => {
+    if (!line) return;
+    if (line.kind === "more") { fullFiles.add(line.path); renderResults({ kind: "hit", i: line.g.hits[PER_FILE], path: line.path }); return; }
+    if (line.kind === "file") { if (toFile) openFile(results.hits[line.g.hits[0]].n); else viewFile(line.g); return; }
+    const hit = results.hits[line.i];
+    if (toFile) openFile(hit.n);
+    else if (hit.chunk_id) viewHits([hit.n]);
+    else openFile(hit.n, null, "ファイルを開きました（ファイル名で見つけたものは、Enter でファイルを開きます）");
+  };
+  // a hit chosen in the pane's list of a file: shown in the list under its file, and chosen there
+  const showHit = (i) => {
+    const hit = results.hits[i];
+    if (grouped()) {
+      openFiles.add(hit.path);
+      if (groupOf.get(hit.path).hits.indexOf(i) >= PER_FILE) fullFiles.add(hit.path);
+    } else if (i >= visible) visible = Math.min(results.hits.length, i + 1);
+    renderResults({ kind: "hit", i, path: hit.path });
+    resultsEl.focus({ preventScroll: true });
+  };
+  // ← and →: a file's row folds and unfolds; on a hit, ← goes up to its file's row
+  const sideways = (open) => {
+    const line = lines[activeLine];
+    if (!line || !grouped()) return;
+    const isOpen = openFiles.has(line.path);
+    if (line.kind !== "file") {
+      if (!open) selectLine(findLine({ kind: "file", path: line.path }));
+      return;
+    }
+    if (open && isOpen) { selectLine(activeLine + 1); return; }
+    if (open === isOpen) return;
+    if (open) openFiles.add(line.path); else { openFiles.delete(line.path); fullFiles.delete(line.path); }
+    renderResults({ kind: "file", path: line.path });
+  };
+  const moreLeft = () => (grouped() ? groups.length - filesShown : results.hits.length - visible);
 
   // how many of the answer's hits the list shows: at first a few of each file (at least
   // MORE_STEP / 2, at most SEARCH_SHOWN), then MORE_STEP more each time "show more" is pressed
@@ -3243,31 +4159,60 @@ MANAGE_JS = r"""(() => {
   const SEARCH_SHOWN = 30;
   let visible = 0;
   const firstShown = (r) => (r && r.hits ? Math.min(r.hits.length, Math.min(SEARCH_SHOWN, Math.max(r.first || 0, MORE_STEP / 2))) : 0);
-  const renderResults = (keepPane) => {
-    const list = $("#results");
+  // a search that found nothing: what each condition dropped would find, counted once it settled
+  const askRelax = (mine) => {
+    results.relax = { pending: true };
+    renderResults();
+    const s = searchState();
+    api.relax(s).then((r) => { if (mine === searchSeq && results) { results.relax = r; renderResults(); } })
+      .catch(() => { if (mine === searchSeq && results) { results.relax = null; renderResults(); } });
+  };
+  const relaxNote = () => {
+    const r = results.relax;
+    if (!r) return null;
+    if (r.pending) return "条件をゆるめると見つかるかを数えています…";
+    const ways = r.ways.filter((w) => w.count > 0);
+    if (!ways.length) return r.ways.length ? "条件を 1 つずつゆるめても見つかりませんでした。別の語で探してみてください。" : null;
+    return h("span", { class: "relax" }, h("span", { text: "こうすると見つかります:" }),
+      ways.map((w) => {
+        const unit = ("name" in w.apply ? w.apply.name : switches.name.checked) ? "件" : "か所";
+        return h("button", { type: "button", class: "btn", onclick: () => applyState(w.apply) },
+          w.label, h("small", { text: `（${fmt(w.count)}${w.more ? " 以上" : ""} ${unit}）` }));
+      }));
+  };
+  const renderResults = (want) => {
+    const list = resultsEl;
     const note = $("#search-note");
     $("#search-tips").hidden = Boolean(results);
     $("#search-body").hidden = !results || Boolean(results.error) || !results.hits.length;
     $("#search-more").hidden = true;
     note.hidden = true;
     note.className = "search-note";
-    if (!results) { list.replaceChildren(); $("#search-meta").textContent = ""; renderFacets(); return; }
-    if (results.error) {
+    const before = lines[activeLine];
+    const keep = want || (before ? { kind: before.kind, i: before.i, path: before.path } : null);
+    if (!results || results.error) {
       list.replaceChildren();
+      lines = [];
+      activeLine = -1;
+      pointAtLine();
       $("#search-meta").textContent = "";
-      note.hidden = false;
-      note.classList.add("error");
-      note.textContent = results.error;
+      if (results) {
+        note.hidden = false;
+        note.classList.add("error");
+        note.textContent = results.error;
+      }
       renderFacets();
+      renderPreview();
       return;
     }
-    const hits = results.hits.slice(0, visible);
     // every match counted, then how many are shown: the list holds a few of each file first
     const unit = switches.name.checked ? "件" : "か所";
     const files = !switches.name.checked && results.files ? `（${fmt(results.files)} ファイル）` : "";
-    const shown = hits.length < results.total ? `のうち ${fmt(hits.length)} ${unit}を表示` : "";
+    lines = buildLines();
+    const hitsShown = lines.filter((l) => l.kind === "hit").length;
+    const shown = !grouped() && hitsShown < results.total ? `のうち ${fmt(hitsShown)} ${unit}を表示` : "";
     $("#search-meta").textContent = results.total
-      ? `${fmt(results.total)}${results.pooled ? ` ${unit}以上` : ` ${unit}`}${files}${shown}　${fmt(results.ms)} ミリ秒` : "見つかりません";
+      ? `${fmt(results.total)}${results.pooled ? ` ${unit}以上` : ` ${unit}`}${files}${shown}　${took(results.ms)}` : "見つかりません";
     const notes = [];
     if (results.variants && results.variants.length) notes.push(`言い換えも探しました: ${results.variants.join("、")}`);
     const pending = pendingIn(results.roots || []);
@@ -3295,52 +4240,101 @@ MANAGE_JS = r"""(() => {
     if (results.missing) notes.push(`地図のこの種類のうち ${results.missing} フォルダはインデックスにないため、探していません。`);
     if (results.exclude && results.exclude.length) notes.push(`除外: ${results.exclude.join("、")}`);
     notes.push(...(results.hints || []));
-    if (!hits.length && !results.roots.length) notes.push("探すフォルダがありません。フォルダのタブで追加してください。");
-    if (notes.length) { note.hidden = false; note.replaceChildren(...notes.map((t) => (typeof t === "string" ? h("span", { text: t }) : t))); }
+    if (!results.hits.length && !results.roots.length) notes.push("探すフォルダがありません。フォルダのタブで追加してください。");
+    else if (!results.total) notes.push(relaxNote());
+    const said = notes.filter(Boolean);
+    if (said.length) { note.hidden = false; note.replaceChildren(...said.map((t) => (typeof t === "string" ? h("span", { text: t }) : t))); }
     renderFacets();
     const terms = allTerms();
-    put(list, hits.map((hit, i) => {
-      const name = base(hit.path);
-      const heading = hit.crumb || (hit.title !== name ? hit.title : "");
-      const item = h("li", { class: `result${i === activeHit ? " active" : ""}${collectedIds.has(hit.chunk_id) ? " collected" : ""}`,
-        role: "option", "aria-selected": String(i === activeHit), "data-chunk": hit.chunk_id || "" },
-        h("div", { class: "r-head" }, h("span", { class: "r-name", text: name, title: hit.path }),
-          h("span", { class: "r-where", text: [heading, hit.location].filter(Boolean).join("　") }),
-          h("span", { class: "r-collected", text: "調査リスト" })),
-        h("p", { class: "r-snippet" }, markTerms(hit.snippet, terms.concat(hit.terms))),
-        ...elsewhereLines(hit),
-        moreLine(hit),
-        // the name is in bold above: the date first, so it is never the part cut off, then the folder
-        h("span", { class: "r-path", text: `${hit.modified}　${nearDir(hit.path)}`, title: hit.path }),
-        hit.newer_version ? h("span", { class: "r-flag", text: `新しい版かもしれません: ${base(hit.newer_version)}` }) : null);
-      item.addEventListener("click", () => { selectHit(i, false); q.focus({ preventScroll: true }); });
-      item.addEventListener("dblclick", () => (hit.chunk_id ? viewHits([hit.n]) : openFile(hit.n)));
-      return item;
+    list.setAttribute("role", grouped() ? "tree" : "listbox");
+    list.setAttribute("aria-label", grouped() ? "検索結果（ファイルごと）" : "検索結果");
+    put(list, lines.map((line, k) => {
+      const el = line.kind === "file" ? fileRow(line.g, terms) : line.kind === "more" ? moreRow(line) : hitRow(results.hits[line.i], terms, grouped());
+      el.id = `res-${k}`;
+      line.el = el;
+      el.addEventListener("click", (e) => {
+        if (line.kind === "file" && e.target.closest(".r-disc")) { activeLine = k; sideways(!openFiles.has(line.path)); }
+        else if (line.kind === "more") lineAction(line);
+        else selectLine(k, false);
+        resultsEl.focus({ preventScroll: true });
+      });
+      el.addEventListener("dblclick", () => lineAction(line));
+      return el;
     }));
-    // the hits with a spot to frame, up to VIEW_TOGETHER: named by their count, like the single one's button
-    const together = Math.min(VIEW_TOGETHER, hits.filter((x) => x.chunk_id).length);
-    const left = results.hits.length - hits.length;
+    // the hits with a spot to frame, up to VIEW_TOGETHER, as they stand in the list (a folded file: its best)
+    const inOrder = lines.map((l) => (l.kind === "hit" ? l.i : l.kind === "file" && !openFiles.has(l.path) ? l.g.hits[0] : null))
+      .filter((i) => i != null).map((i) => results.hits[i]).filter((x) => x.chunk_id);
+    const together = Math.min(VIEW_TOGETHER, inOrder.length);
+    viewTogether = inOrder.slice(0, VIEW_TOGETHER).map((x) => x.n);
+    const left = moreLeft();
     $("#view-all").hidden = together < 2;
-    $("#view-all").textContent = `${together} 件の該当箇所をまとめて見る`;
-    $("#more-hits").hidden = !left;
+    $("#view-all").textContent = `上から ${together} か所を読み取り画面で見る`;
+    $("#more-hits").hidden = left <= 0;
     // the list holds the first SEARCH_POOL matches: past them, the count says more than can be shown
     const beyond = results.total > results.hits.length ? `。上位 ${fmt(results.hits.length)} ${unit}まで` : "";
-    $("#more-hits").textContent = `もっと見る（残り ${fmt(left)} ${unit}${beyond}）`;
-    $("#search-more").hidden = together < 2 && !left;
+    $("#more-hits").textContent = grouped() ? `もっと見る（残り ${fmt(left)} ファイル${beyond}）` : `もっと見る（残り ${fmt(left)} ${unit}${beyond}）`;
+    $("#search-more").hidden = together < 2 && left <= 0;
     fitPanes();
-    if (!keepPane) renderPreview();
+    let k = findLine(keep);
+    if (k === -1) {  // new hits: the best one, the list from its top
+      k = Math.max(0, lines.findIndex((l) => l.kind === "hit"));
+      list.scrollTop = 0;
+    }
+    selectLine(k, Boolean(want));
   };
-  // more hits under the list, in rank order whatever their file; the chosen one stays in the pane
+  let viewTogether = [];
+  // under its file's row a hit is told by its place: the page first, then the end of its heading
+  // path (the start is the same for the hits of one chapter); the whole path is the title
+  const headTail = (crumb) => String(crumb || "").split(" > ").slice(-2).join(" > ");
+  const hitRow = (hit, terms, sub) => {
+    const name = base(hit.path);
+    const heading = hit.crumb || (hit.title !== name ? hit.title : "");
+    return h("li", { class: `result${sub ? " hit-row" : ""}${collectedIds.has(hit.chunk_id) ? " collected" : ""}`,
+      role: sub ? "treeitem" : "option", "aria-level": sub ? "2" : null, "aria-selected": "false", "data-chunk": hit.chunk_id || "" },
+      h("div", { class: "r-head" }, sub ? null : h("span", { class: "r-name", text: name, title: hit.path }),
+        h("span", { class: "r-where", title: [heading, hit.location].filter(Boolean).join("　"),
+          text: (sub ? [hit.location, headTail(heading)] : [heading, hit.location]).filter(Boolean).join("　") }),
+        h("span", { class: "r-collected", text: "調査リスト" })),
+      h("p", { class: "r-snippet" }, markTerms(hit.snippet, terms.concat(hit.terms))),
+      ...elsewhereLines(hit),
+      moreLine(hit),
+      // the name is in bold above: the date first, so it is never the part cut off, then the folder
+      sub ? null : h("span", { class: "r-path", text: `${hit.modified}　${nearDir(hit.path)}`, title: hit.path }),
+      hit.newer_version ? h("span", { class: "r-flag", text: `新しい版かもしれません: ${base(hit.newer_version)}` }) : null);
+  };
+  // a file's row: its name, how many of its sections matched, its folder and its best hit's heading;
+  // folded, the best hit's line under it
+  const fileRow = (g, terms) => {
+    const best = results.hits[g.hits[0]];
+    const open = openFiles.has(g.path);
+    const name = base(g.path);
+    const heading = best.crumb || (best.title !== name ? best.title : "");
+    const n = countOf(g);
+    return h("li", { class: "result file-row", role: "treeitem", "aria-level": "1", "aria-expanded": String(open), "aria-selected": "false" },
+      h("div", { class: "r-file" }, h("span", { class: "r-disc", "aria-hidden": "true", title: open ? "たたむ（←）" : "開く（→）" }),
+        placeIcon(fileKind(g.path)),
+        h("span", { class: "r-name", text: name, title: g.path }),
+        h("span", { class: "r-count", text: results.file_counts_all ? `${fmt(n)} か所` : `一覧に ${fmt(n)} か所`,
+          title: results.file_counts_all ? "このファイルで当たった節の数" : "一覧の中で、このファイルに当たった節の数" }),
+        h("span", { class: "r-where", text: headTail(heading), title: heading })),
+      h("span", { class: "r-path r-sub", text: `${best.modified}　${nearDir(g.path)}`, title: g.path }),
+      open ? null : h("p", { class: "r-best" }, markTerms(best.snippet, terms.concat(best.terms))),
+      best.newer_version ? h("span", { class: "r-flag r-sub", text: `新しい版かもしれません: ${base(best.newer_version)}` }) : null);
+  };
+  const moreRow = (line) => h("li", { class: "result more-row", role: "treeitem", "aria-level": "2", "aria-selected": "false" },
+    `あと ${fmt(line.left)} か所を見る`);
+  // more hits under the list (more files, grouped); the chosen one stays in the pane
   const showMoreHits = () => {
-    visible = Math.min(results.hits.length, visible + MORE_STEP);
-    renderResults(true);
+    if (grouped()) filesShown = Math.min(groups.length, filesShown + FILES_STEP);
+    else visible = Math.min(results.hits.length, visible + MORE_STEP);
+    renderResults();
   };
 
-  // the list and the pane take the rest of the window's height; a window too short or too narrow
-  // for that scrolls as a whole page instead
+  // the list and the pane take the rest of the window's height (one above the other when narrow);
+  // a window too short for that scrolls as a whole page instead
   const fitPanes = () => {
     const body = $("#search-body");
-    const fit = tab === "search" && !body.hidden && innerWidth > 900;
+    const fit = tab === "search" && !body.hidden;
     document.body.classList.toggle("search-fit", fit);
     body.classList.remove("fit");
     if (!fit) return;
@@ -3354,10 +4348,10 @@ MANAGE_JS = r"""(() => {
   addEventListener("resize", fitPanes);
   // the note and the narrowing buttons above change height as results come and go
   const aboveObserver = new ResizeObserver(() => fitPanes());
-  for (const id of ["#search-bar-box", "#search-note", "#facets"]) aboveObserver.observe($(id));
+  for (const id of ["#search-bar-box", "#search-note", "#facets", "#conds", "#collect-bar"]) aboveObserver.observe($(id));
   // the reading typed before a Japanese conversion is not a term yet: search once it is confirmed
   const searchSoon = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => runSearch(false), 250); };
-  q.addEventListener("input", (e) => { if (!e.isComposing) searchSoon(); });
+  q.addEventListener("input", (e) => { if (q.value.trim()) closeHistory(); if (!e.isComposing) searchSoon(); });
   q.addEventListener("compositionend", searchSoon);
   scopeSel.addEventListener("change", () => { withinPath = ""; place = null; closePlaces(); showPlace(); runSearch(false); });  // another scope: its own places
   Object.values(switches).forEach((box) => box.addEventListener("change", () => runSearch(false)));
@@ -3365,40 +4359,76 @@ MANAGE_JS = r"""(() => {
   const moreToggle = $("#more-opts-toggle");
   const moreBox = $("#more-opts");
   const showMore = () => {
-    const on = [switches.all, switches.name, switches.regex].filter((box) => box.checked).length;
+    const on = [switches.name, switches.regex].filter((box) => box.checked).length;
     moreToggle.textContent = on ? `詳細条件（${on}）` : "詳細条件";
     moreToggle.setAttribute("aria-expanded", String(!moreBox.hidden));
   };
   moreToggle.addEventListener("click", () => { moreBox.hidden = !moreBox.hidden; showMore(); });
-  [switches.all, switches.name, switches.regex].forEach((box) => box.addEventListener("change", showMore));
-  q.addEventListener("keydown", (e) => {
-    if (composing(e)) return;  // Enter, the arrows and Escape belong to the conversion then
-    const hits = results && results.hits ? results.hits.slice(0, visible) : [];
-    if (e.key === "Enter") {
+  [switches.name, switches.regex].forEach((box) => box.addEventListener("change", showMore));
+
+  // ---- the keys of the search tab, wherever the keyboard is in it (see the 「キー」 box)
+  const keysBox = $("#keys");
+  const keysButton = $("#keys-open");
+  const toggleKeys = (open = keysBox.hidden) => { keysBox.hidden = !open; keysButton.setAttribute("aria-expanded", String(open)); };
+  const closeKeys = () => { if (keysBox.hidden) return false; toggleKeys(false); return true; };
+  keysButton.addEventListener("click", () => toggleKeys());
+  document.addEventListener("mousedown", (e) => { if (!keysBox.hidden && !e.target.closest("#keys, #keys-open")) toggleKeys(false); });
+  // what Esc closes first: a menu, the keys, a list under a box, the investigation list
+  const closePopups = () => closeMenu(true) || closeKeys() || closeHistory() || closeCollect();
+  const textBox = (el) => Boolean(el && el.closest && el.closest("input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]"));
+  const pageRows = () => {
+    const line = lines[activeLine];
+    const tall = line && line.el ? Math.max(24, line.el.offsetHeight) : 60;
+    return Math.max(1, Math.floor((resultsEl.clientHeight || innerHeight / 2) / tall) - 1);
+  };
+  const searchKeys = (e) => {
+    const t = e.target;
+    const inQ = t === q;
+    const typing = textBox(t);
+    const k = e.key;
+    if (k === "Escape") {
+      e.preventDefault();  // a search box would empty itself
+      if (closePopups()) return;
+      q.focus();
+      q.select();  // the words are kept: typing replaces them, the arrows keep them
+      return;
+    }
+    if ((k === "?" && !typing) || (k === "/" && e.ctrlKey)) { e.preventDefault(); toggleKeys(); return; }
+    if (e.altKey && !e.ctrlKey && (k === "PageDown" || k === "PageUp")) { e.preventDefault(); scrollPane(k === "PageDown" ? 1 : -1); return; }
+    const hit = results && results.hits && lines.length ? results.hits[activeHit] : null;
+    if (e.ctrlKey && e.shiftKey && !e.altKey && letter(e, "c") && hit) { e.preventDefault(); copyCitation(hit); return; }
+    if (e.ctrlKey && e.altKey && !e.shiftKey && letter(e, "c") && hit) { e.preventDefault(); copyPath(hit.path); return; }
+    if (typing && !inQ) return;  // the other boxes keep their keys
+    if (e.altKey && !e.ctrlKey && (k === "ArrowDown" || k === "ArrowUp")) { e.preventDefault(); findTerm(k === "ArrowDown" ? 1 : -1); return; }
+    if (k === "Enter") {
+      if (!inQ && t.closest && t.closest("button, a[href], summary, input")) return;  // the button pressed acts
       e.preventDefault();
       // typed on since the hits came, or still searching: the hits shown are another query's,
       // and Enter must not open one of them under the new words
       const stale = searching || queryKey() !== shownFor;
-      if (stale || !results || results.error || !hits.length) { runSearch(false); return; }
-      const hit = hits[activeHit];
-      if (hit) (hit.chunk_id ? viewHits([hit.n]) : openFile(hit.n));
-    } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && hits.length) {
-      e.preventDefault();
-      if (e.key === "ArrowDown" && activeHit === hits.length - 1 && visible < results.hits.length) {
-        showMoreHits();  // past the last hit shown: the next ones come in
-        selectHit(activeHit + 1, true);
-        return;
-      }
-      selectHit(Math.max(0, Math.min(hits.length - 1, activeHit + (e.key === "ArrowDown" ? 1 : -1))), true);
-    } else if (e.key === "c" && e.ctrlKey && e.shiftKey && hits[activeHit]) {
-      e.preventDefault();
-      copyCitation(hits[activeHit]);
-    } else if (e.key === "Escape" && q.value) {
-      e.preventDefault();
-      q.value = "";
-      runSearch(false);
+      if (inQ && (stale || !results || results.error || !lines.length)) { runSearch(false); return; }
+      lineAction(lines[activeLine], e.ctrlKey);
+      return;
     }
-  });
+    if (!lines.length || e.altKey || e.metaKey || (e.ctrlKey && k !== "Home" && k !== "End")) {
+      // a letter typed with the list chosen goes into the box
+      if (!typing && !e.ctrlKey && !e.altKey && !e.metaKey && k.length === 1 && k !== " " && k !== "/" && t === resultsEl) q.focus();
+      return;
+    }
+    let to = null;
+    if (k === "ArrowDown" || k === "ArrowUp") to = activeLine + (k === "ArrowDown" ? 1 : -1);
+    else if (k === "PageDown" || k === "PageUp") to = activeLine + (k === "PageDown" ? 1 : -1) * pageRows();
+    else if (!typing && k === "Home") to = 0;
+    else if (!typing && k === "End") to = lines.length - 1;
+    else if (!typing && (k === "ArrowLeft" || k === "ArrowRight") && grouped()) { e.preventDefault(); sideways(k === "ArrowRight"); return; }
+    else {
+      if (!typing && k.length === 1 && k !== " " && k !== "/" && t === resultsEl) q.focus();
+      return;
+    }
+    e.preventDefault();
+    if (to > lines.length - 1 && moreLeft() > 0) showMoreHits();  // past the last row shown: the next ones come in
+    selectLine(Math.max(0, Math.min(lines.length - 1, to)), true);
+  };
 
   // ---- tabs
   const tabButtons = { folders: $("#tab-folders"), map: $("#tab-map"), search: $("#tab-search") };
@@ -3414,6 +4444,9 @@ MANAGE_JS = r"""(() => {
     }
     if (name === "map") loadMap(false);
     if (name === "search") { fillScopes(); q.focus(); }
+    if (name === "folders" && data) refresh();  // the other tabs looked only at the reading meanwhile
+    document.body.classList.toggle("on-search", name === "search");
+    api.tab_shown(name).catch(() => {});  // the window's title names the tab
     fitPanes();
     try { history.replaceState(null, "", `#${name}`); } catch (e) { /* the hash only remembers the tab */ }
   };
@@ -3428,8 +4461,30 @@ MANAGE_JS = r"""(() => {
     e.preventDefault();
   });
 
-  // ---- polling: every second while reading, every few seconds otherwise
+  // ---- polling: every second while reading, every few seconds otherwise. The folders tab asks
+  // for every folder; the map and search tabs only for the reading (see tick)
   let timer = 0;
+  let toldUnreadable = false;  // said once, not at every look while the index cannot be read
+  const schedule = () => {
+    clearTimeout(timer);
+    timer = setTimeout(tick, requested.size ? 500 : data && data.reader ? 1000 : 4000);
+  };
+  const tick = async () => {
+    if (tab === "folders" || !data || requested.size || searchAfterUpdate) { await refresh(); return; }
+    clearTimeout(timer);
+    let s = null;
+    try { s = await api.status(); } catch (e) { s = null; }
+    const was = data.reader;
+    // the reader started, ended or moved on to another folder: the folders are counted again
+    if (!s || Boolean(was) !== Boolean(s.reader) || (was && s.reader && keyOf(was.current || "") !== keyOf(s.reader.current || ""))) {
+      await refresh();
+      return;
+    }
+    toldUnreadable = false;
+    Object.assign(data, s);
+    renderBand();  // written into in place
+    schedule();
+  };
   const refresh = async () => {
     clearTimeout(timer);
     try {
@@ -3469,10 +4524,12 @@ MANAGE_JS = r"""(() => {
         searchAfterUpdate = false;
         if (q.value.trim()) runSearch(true);  // the narrowing chosen stays
       }
+      toldUnreadable = false;
     } catch (e) {
-      toast(`インデックスを読み込めませんでした: ${reason(e)}`);
+      if (!toldUnreadable) toast(`インデックスを読み込めませんでした: ${reason(e)}`, null, true);
+      toldUnreadable = true;
     } finally {
-      timer = setTimeout(refresh, requested.size ? 500 : data && data.reader ? 1000 : 4000);
+      schedule();
     }
   };
 
@@ -3485,7 +4542,8 @@ MANAGE_JS = r"""(() => {
     else if (what === "synonyms") {
       api.open_synonyms().then(() => toast("言い換えのファイルを開きました。保存すると、次の検索から使います")).catch(failed("開けませんでした"));
     }
-    else if (what === "view-all") viewHits(results.hits.filter((x) => x.chunk_id).slice(0, VIEW_TOGETHER).map((x) => x.n));
+    else if (what === "view-all") viewHits(viewTogether);
+    else if (what === "collect-cite") copyCollected();
     else if (what === "settings") openSettings();
     else if (what === "more-hits") showMoreHits();
     else if (what === "collect-view") viewCollected();
@@ -3522,8 +4580,15 @@ MANAGE_JS = r"""(() => {
     }
   });
   document.addEventListener("keydown", (e) => {
-    const typing = e.target.closest("input, textarea, [contenteditable]") || $("#confirm").open || $("#settings").open;
+    const modal = $("#confirm").open || $("#settings").open;
+    const typing = e.target.closest("input, textarea, [contenteditable]") || modal;
     if (e.key === "s" && e.ctrlKey && tab === "map") { e.preventDefault(); saveMap(); return; }
+    // Ctrl+1, 2, 3: the tabs, in their order
+    const nth = { 1: "folders", 2: "map", 3: "search" }[(/^Digit(\d)$/.exec(e.code) || [])[1] || e.key];
+    if (nth && e.ctrlKey && !e.altKey && !e.shiftKey && !modal && !composing(e)) { e.preventDefault(); showTab(nth); return; }
+    if (tab === "search" && !modal && !composing(e) && !e.defaultPrevented) {
+      if (!(e.key === "/" && !e.ctrlKey) && !(e.key === "f" && e.ctrlKey)) { searchKeys(e); return; }
+    }
     if ((e.key === "/" && !typing) || (e.key === "f" && e.ctrlKey)) {
       const box = tab === "map" ? $("#map-filter-box") : tab === "search" ? $("#search-bar-box") : $("#filter-box");
       const input = tab === "map" ? mapFilter : tab === "search" ? q : filterInput;

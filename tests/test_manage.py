@@ -135,11 +135,12 @@ def test_an_indexed_file_is_shown_selected_in_its_folder(api, folder, monkeypatc
 
 
 def test_the_search_tab_offers_the_folder_and_the_path_of_a_hit():
-    assert 'text: "フォルダを開く"' in manage.MANAGE_JS and "reveal(hit.path)" in manage.MANAGE_JS
-    assert 'text: "パスをコピー"' in manage.MANAGE_JS and "copyPath(hit.path)" in manage.MANAGE_JS
-    # on the path's line, kept apart from the buttons that act on the hit
-    on_path = manage.MANAGE_JS.split('class: "pv-path-ops"', 1)[1].split('class: "pv-ops"', 1)[0]
-    assert all(label in on_path for label in ("フォルダを開く", "パスをコピー", "このファイルの中だけを探す"))
+    # in the pane's "…" menu, beside its two buttons: the reading view and the file
+    menu = manage.MANAGE_JS.split('menuButton("ほかの操作", [', 1)[1].split("]),", 1)[0]
+    assert '["フォルダを開く", () => reveal(hit.path)]' in menu and '["パスをコピー", () => copyPath(hit.path)' in menu
+    assert all(label in menu for label in ("出典をコピー", "リストに入れる", "このファイルの中だけを探す"))
+    ops = manage.MANAGE_JS.split('h("div", { class: "pv-ops" },', 1)[1].split("menuButton(", 1)[0]
+    assert 'text: "読み取り画面"' in ops and 'text: "ファイルを開く"' in ops
 
 
 def test_update_rebuild_and_forget(api, folder, tmp_path):
@@ -313,7 +314,8 @@ def test_search_finds_other_wordings_and_says_why_nothing_was_found(api, folder,
     out = api.search({"text": "サーバ", "variants": True})
     assert out["variants"] == ["サーバー"] and out["hits"]
     out = api.search({"text": "timeout -timeout"})
-    assert not out["hits"] and any("除外" in hint for hint in out["hints"])
+    assert not out["hits"] and any(w["label"].startswith("除外") and w["count"]
+                                   for w in api.relax({"text": "timeout -timeout"})["ways"])
     assert any("1 文字" in hint for hint in api.search({"text": "m"})["hints"])
     assert api.search({"text": "md"})["hints"] == []  # quick enough: nothing to say
     monkeypatch.setattr(manage, "SLOW_SHORT", -1)

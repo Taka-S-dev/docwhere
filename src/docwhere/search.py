@@ -321,7 +321,12 @@ def _with_heading_pages(index: Index, hits: list[Hit]) -> list[Hit]:
 def _count(scored: list[tuple], found: dict | None) -> None:
     if found is not None:
         found["sections"] = len(scored)
-        found["files"] = len({s[1]["path"] for s in scored})
+        by_file: dict[str, int] = {}
+        for s in scored:
+            by_file[s[1]["path"]] = by_file.get(s[1]["path"], 0) + 1
+        found["files"] = len(by_file)
+        if "by_file" in found:  # asked for: the sections matched in each file, before any are kept
+            found["by_file"] = by_file
         found.setdefault("at_least", False)
 
 
