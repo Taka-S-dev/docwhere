@@ -36,7 +36,31 @@ def test_default_is_acrobat_then_the_default_app(launched, monkeypatch):
 
 def test_missing_program_falls_back_to_the_default_app(launched, tmp_path):
     message = opener._pdf("m.pdf", {"page": 7}, {"command": [str(tmp_path / "gone.exe"), "{file}"]})
-    assert launched == [["default", "m.pdf"]] and "not found" in message
+    assert launched == [["default", "m.pdf"]] and "gone.exe が見つからない" in message
+
+
+def test_messages_say_in_japanese_what_was_opened(launched, program, monkeypatch):
+    monkeypatch.setattr(opener, "_acrobat", lambda: r"C:\Acrobat\Acrobat.exe")
+    assert opener._pdf("m.pdf", {"page": 110}) == "Acrobat で p.110 を開きました"
+    assert opener._pdf("m.pdf", {"page": 5}, {"command": [program, "{file}"]}) == "SumatraPDF で p.5 を開きました"
+    monkeypatch.setattr(opener, "_acrobat", lambda: None)
+    plain = opener._pdf("m.pdf", {"page": 2})
+    assert plain.startswith("既定の PDF アプリで開きました") and "窓の「設定」" in plain  # where the windows show it
+    assert "docwhere viewer pdf" in opener.for_command_line(plain) and "窓" not in opener.for_command_line(plain)
+    monkeypatch.setattr(opener.shutil, "which", lambda name: r"C:\VS Code\code.cmd")
+    assert opener._text("a.md", {"line": 12}) == "VS Code で 12 行目を開きました"
+
+
+def test_a_failed_jump_still_opens_the_file_and_says_so(launched, tmp_path, monkeypatch):
+    sheet = tmp_path / "a.xlsx"
+    sheet.write_bytes(b"")
+
+    def broken(path, anchor):
+        raise OSError("Excel が応答しません")
+
+    monkeypatch.setattr(opener, "_excel", broken)
+    message = opener.open_at(str(sheet), {"sheet": "S", "cell": "A1"})
+    assert launched == [["default", str(sheet)]] and message.startswith("該当箇所には移れず、ファイルだけを開きました")
 
 
 def test_pdf_app_setting_is_validated(tmp_path, program):

@@ -656,7 +656,7 @@ def _section_on_page(index: Index, chunk_id: int, page: str) -> int:
 
 
 def cmd_open(args) -> int:
-    from docwhere.opener import open_at
+    from docwhere.opener import for_command_line, open_at
     from docwhere.window import pdf_app
 
     from docwhere.search import section_hit
@@ -671,7 +671,7 @@ def cmd_open(args) -> int:
         hit = _last_hit(index, args.n)
     else:
         raise LookupError("give a hit number N or --id")
-    print(f"{Path(hit['path']).name}: {open_at(hit['path'], hit['anchor'], pdf_app(index.path))}")
+    print(f"{Path(hit['path']).name}: {for_command_line(open_at(hit['path'], hit['anchor'], pdf_app(index.path)))}")
     return 0
 
 

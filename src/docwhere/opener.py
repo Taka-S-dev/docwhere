@@ -20,10 +20,15 @@ WORD_FIND_SECONDS = 3.0  # and the longest that trying may take (each costs Word
 WORD_AROUND = (24, 8)  # characters each side of the term to look for in Word, then fewer
 WD_WITH_IN_TABLE = 12  # Range.Information: whether the range is inside a table
 _MACROS_BY_UI = 2  # msoAutomationSecurityByUI
+# Where the user sets the PDF app, as the messages below say it: the windows' settings. The
+# command line says its own command instead (see for_command_line).
+PDF_SETTING_HINT = "PDF アプリは窓の「設定」で選べます"
+PDF_COMMAND_HINT = "PDF アプリは docwhere viewer pdf で設定できます"
 
 
 def open_at(path: str, anchor: dict, pdf_app: dict | None = None) -> str:
-    """Open ``path`` positioned at ``anchor``; return a one-line description of what happened.
+    """Open ``path`` positioned at ``anchor``; return a one-line description of what happened,
+    in Japanese, for the user (a toast in the windows, a line of ``docwhere open``).
 
     ``pdf_app`` is the PDF application set with ``viewer pdf`` ({"command": [...]}), if any.
     """
@@ -48,7 +53,13 @@ def open_at(path: str, anchor: dict, pdf_app: dict | None = None) -> str:
         return handler(os.path.abspath(path), anchor)
     except Exception as e:
         start_file(path)
-        return f"opened without jumping ({type(e).__name__}: {e})"
+        return f"該当箇所には移れず、ファイルだけを開きました（{type(e).__name__}: {e}）"
+
+
+def for_command_line(message: str) -> str:
+    """``message`` as the command line shows it: naming the command that sets the PDF app, as
+    there is no settings button there."""
+    return message.replace(PDF_SETTING_HINT, PDF_COMMAND_HINT)
 
 
 def start_file(path: str) -> None:
@@ -84,15 +95,15 @@ def _pdf(path: str, anchor: dict, pdf_app: dict | None = None) -> str:
         program = command[0]
         if not Path(program).is_file():
             start_file(path)
-            return f"opened in the default PDF app ({program} not found, cannot jump to the page)"
+            return f"既定の PDF アプリで開きました（{program} が見つからないので、ページは指定できません）"
         args = [arg.replace("{page}", str(page)).replace("{file}", path) for arg in command[1:]]
         subprocess.Popen([program, *args])
-        return f"opened at p.{page} in {Path(program).stem}"
+        return f"{Path(program).stem} で p.{page} を開きました"
     if acrobat := _acrobat():
         subprocess.Popen([acrobat, "/A", f"page={page}", path])
-        return f"opened at p.{page} in Acrobat"
+        return f"Acrobat で p.{page} を開きました"
     start_file(path)
-    return "opened in the default PDF app (cannot jump to the page; set one with: viewer pdf)"
+    return f"既定の PDF アプリで開きました（ページは指定できません。{PDF_SETTING_HINT}）"
 
 
 def _acrobat() -> str | None:
@@ -141,7 +152,7 @@ def _word(path: str, anchor: dict) -> str:
     if found is not None:
         found.Select()
     app.Activate()
-    return "opened at the hit" if found is not None else "opened (hit text not found in Word)"
+    return "該当箇所を選んで開きました" if found is not None else "開きました（Word の中で該当箇所が見つかりませんでした）"
 
 
 def _find_in_word(doc, term: str, line: str):
@@ -288,12 +299,12 @@ def _excel(path: str, anchor: dict) -> str:
     wb = _already_open(app.Workbooks, path) or app.Workbooks.Open(path)
     wb.Activate()
     if "cell" not in anchor:
-        return "opened"
+        return "開きました"
     ws = wb.Worksheets(anchor["sheet"])
     ws.Activate()
     ws.Range(anchor["cell"]).Select()
     _to_front(app.Hwnd)
-    return f"opened at {anchor['sheet']}!{anchor['cell']}"
+    return f"{anchor['sheet']}!{anchor['cell']} を選んで開きました"
 
 
 def _powerpoint(path: str, anchor: dict) -> str:
@@ -303,16 +314,16 @@ def _powerpoint(path: str, anchor: dict) -> str:
     window.Activate()
     slide = anchor.get("slide", 1)
     window.View.GotoSlide(slide)
-    return f"opened at slide {slide}"
+    return f"スライド {slide} を開きました"
 
 
 def _text(path: str, anchor: dict) -> str:
     code = shutil.which("code")
     if code and "line" in anchor:
         subprocess.Popen([code, "-g", f"{path}:{anchor['line']}"])
-        return f"opened in VS Code at line {anchor['line']}"
+        return f"VS Code で {anchor['line']} 行目を開きました"
     start_file(path)
-    return "opened"
+    return "開きました"
 
 
 def _to_front(hwnd: int) -> None:
