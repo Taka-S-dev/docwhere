@@ -21,6 +21,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -46,7 +47,7 @@ from docwhere.settings import (
 START_TIMEOUT = 15.0
 DEFAULT_TITLE = "Reference"  # what others see on screen and in the taskbar: no tool name
 DEFAULT_SIZE = (1280, 900)
-MAX_TEXT = 300
+MAX_TEXT = 2000  # a quote or term handed back by the page; a long quoted sentence must still be framed
 
 
 # ---- settings ----------------------------------------------------------------------------
@@ -504,6 +505,7 @@ class Api:
         self._pdf_lock = threading.Lock()
         self._docs: dict[str, tuple[float, object]] = {}
         self._facts: dict[str, dict] = {}  # per open PDF: printed-page offset and outline
+        self._scroll: dict[str, float] = {}  # page file name -> where it was last scrolled to
 
     def _open_pdf(self, pdf: str):
         import pymupdf
@@ -524,16 +526,34 @@ class Api:
         return doc
 
     @bridge_method
-    def page(self, pdf: str, page: int, terms: list, quotes: list, dpi: int = 0) -> str:
-        """The page as an image; ``dpi`` follows the zoom so enlarged text stays sharp."""
+    def page(self, pdf: str, page: int, terms: list, quotes: list, dpi: int = 0, partial: list | None = None) -> str:
+        """The page as an image; ``dpi`` follows the zoom (and the screen's scale) so enlarged text
+        stays sharp. ``partial``: starts of quotes that go on otherwise, framed dashed."""
         from docwhere.viewer import VIEW_DPI, _data_uri, render_page
 
         allowed(self._db, pdf, renditions=True, pdf_only=True)
         dpi = max(MIN_DPI, min(MAX_DPI, int(dpi or VIEW_DPI)))
         with self._pdf_lock:
             doc = self._open_pdf(pdf)
-            data = render_page(pdf, int(page), _texts(terms), dpi, "jpeg", _texts(quotes), source=doc)
+            data = render_page(pdf, int(page), _texts(terms), dpi, "jpeg", _texts(quotes), source=doc, partial=_texts(partial))
         return _data_uri(data)
+
+    @bridge_method
+    def questions(self, name: str) -> dict:
+        """The questions asked before and after the page ``name`` (from the history), and where
+        the page was last scrolled to while open in this window."""
+        older, newer = history_neighbours(self._db.with_name("views"), str(name))
+        return {"older": older, "newer": newer, "scroll": self._scroll.get(str(name), 0)}
+
+    @bridge_method
+    def remember_scroll(self, name: str, y: float) -> bool:
+        """Where the page ``name`` is scrolled to, so going back to it returns there."""
+        name = str(name)
+        if VIEW_NAME.fullmatch(name):
+            self._scroll[name] = max(0.0, float(y))
+            while len(self._scroll) > 200:
+                self._scroll.pop(next(iter(self._scroll)))
+        return True
 
     @bridge_method
     def copy_page(self, pdf: str, page: int, terms: list, quotes: list, region: list | None, source: str,
@@ -719,6 +739,24 @@ class Api:
         return self._pinned
 
 
+VIEW_NAME = re.compile(r"[0-9][0-9-]*\.html")
+
+
+def history_neighbours(views: Path, name: str) -> tuple[dict | None, dict | None]:
+    """The history entries asked just before and just after the page ``name``, as {"file",
+    "title"}; None at either end or when the page is not in the history."""
+    try:
+        history = json.loads((views / "history.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    entries = [{"file": str(h.get("file", "")), "title": str(h.get("title", ""))[:200]} for h in history if isinstance(h, dict)]
+    entries = [e for e in entries if VIEW_NAME.fullmatch(e["file"]) and (views / e["file"]).exists()]
+    at = next((i for i, e in enumerate(entries) if e["file"] == name), None)
+    if at is None:
+        return (entries[0] if entries else None), None  # an unlisted page: the newest question is the one before
+    return (entries[at + 1] if at + 1 < len(entries) else None), (entries[at - 1] if at > 0 else None)
+
+
 def show_in_folder(path: Path) -> str:
     """Open Explorer at a file's folder with the file selected; at the folder alone when the
     file has gone. The caller checks the file is one it may show.
@@ -816,8 +854,23 @@ def placement(hwnd: int) -> dict:
     import win32gui
 
     _, show, _, _, (left, top, right, bottom) = win32gui.GetWindowPlacement(hwnd)
-    return {"width": right - left, "height": bottom - top, "x": left, "y": top,
-            "maximized": show == win32con.SW_SHOWMAXIMIZED}
+    # Windows gives physical pixels; pywebview takes the size and position in logical ones and
+    # scales them itself, so a window saved at 150% grew by half at every start
+    scale = _scale_of(hwnd)
+    return {"width": round((right - left) / scale), "height": round((bottom - top) / scale),
+            "x": round(left / scale), "y": round(top / scale), "maximized": show == win32con.SW_SHOWMAXIMIZED}
+
+
+def _scale_of(hwnd: int | None = None) -> float:
+    """The display scale (1.0 at 96 dpi) of the window, or of the system when there is none."""
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        dpi = user32.GetDpiForWindow(hwnd) if hwnd else user32.GetDpiForSystem()
+        return dpi / 96 if dpi else 1.0
+    except Exception:
+        return 1.0
 
 
 def usable_geometry(geometry: dict) -> dict:
@@ -832,7 +885,8 @@ def usable_geometry(geometry: dict) -> dict:
         import win32api
         import win32con
 
-        point = (int(geometry["x"]) + 40, int(geometry["y"]) + 15)  # a spot inside the title bar
+        scale = _scale_of()  # saved in logical pixels; monitors are found by physical ones
+        point = (int((int(geometry["x"]) + 40) * scale), int((int(geometry["y"]) + 15) * scale))  # inside the title bar
         if win32api.MonitorFromPoint(point, win32con.MONITOR_DEFAULTTONULL):
             return geometry
     except Exception:
@@ -990,6 +1044,16 @@ def run(db: Path, page: Path) -> None:
             pass
 
     closing = threading.Event()
+    timer: list = [None]
+
+    def remember_soon(*_args) -> None:
+        # moved or resized: saved once the window has stayed put for a moment, so the place it was
+        # left at survives a crash or a forced shutdown, not only a closed window
+        if timer[0] is not None:
+            timer[0].cancel()
+        timer[0] = threading.Timer(1.0, remember)
+        timer[0].daemon = True
+        timer[0].start()
 
     def serve() -> None:
         # Nothing may end this loop but the window closing: a dead loop leaves later pages
@@ -1030,6 +1094,8 @@ def run(db: Path, page: Path) -> None:
     window.events.loaded += inject
     window.events.shown += lambda: bring_to_front(api._pinned)  # started behind the terminal
     window.events.closing += remember
+    window.events.moved += remember_soon
+    window.events.resized += remember_soon
     window.events.closing += closing.set
     threading.Thread(target=serve, daemon=True).start()
     try:

@@ -13,6 +13,7 @@ def no_office_export(monkeypatch):
 
     monkeypatch.setattr(rendition, "as_pdf", lambda path, cache: None)
     monkeypatch.setattr(window, "show", lambda db, page: True)  # no GUI in tests; see test_window
+    monkeypatch.setattr(window, "available", lambda: True)
 
 
 def _view(capsys, *args) -> str:
@@ -106,11 +107,19 @@ def test_evidence_spread_over_pages_each_gets_its_closeup_and_page(docs, tmp_pat
     html = _view(capsys, "1", "--quote", "system outline", "--quote", "config --force skips checks", "--quote", "書かれていない文")
     hero = html[html.index('<section class="answer"') : html.index("</section>")]
     assert "根拠 3 件" in hero
-    assert '<a class="closeup" href="#hit1-p1" ' in hero and '<a class="closeup" href="#hit1-p3" ' in hero
+    # each close-up jumps to where its frame is on the page, not to the top of the page
+    assert '<a class="closeup" href="#ev1-spot" ' in hero and '<a class="closeup" href="#ev2-spot" ' in hero
+    assert _figure(html, "hit1-p1").count('id="ev1-spot"') == 1 and 'id="ev2-spot"' in _figure(html, "hit1-p3")
     assert "資料の中で位置を特定できませんでした。" in hero  # the third quote is in no hit file
     # both evidence pages are shown around the hit page, in page order
     positions = [html.index(f'id="hit1-p{p}"') for p in (1, 2, 3)]
     assert positions == sorted(positions)
+
+
+def _figure(html: str, page_id: str) -> str:
+    """The figure (page image and what is drawn over it) with the id ``page_id``."""
+    start = html.index(f'id="{page_id}"')
+    return html[start : html.index("</figure>", start)]
 
 
 def test_evidence_on_a_distant_page_is_found_through_the_index(tmp_path, capsys, monkeypatch):
@@ -126,8 +135,8 @@ def test_evidence_on_a_distant_page_is_found_through_the_index(tmp_path, capsys,
     _search(folder, tmp_path, capsys, monkeypatch, "timeout")  # the hit is p.1
     html = _view(capsys, "1", "--quote", "max retry count is 5")
     hero = html[html.index('<section class="answer"') : html.index("</section>")]
-    assert '<a href="#hit1-p5">p.5</a>' in hero and "#page=5" in hero
-    assert '<a class="closeup" href="#hit1-p5" ' in hero
+    assert '<a href="#ev1-spot">p.5</a>' in hero and "#page=5" in hero
+    assert '<a class="closeup" href="#ev1-spot" ' in hero and 'id="ev1-spot"' in _figure(html, "hit1-p5")
     assert 'id="hit1-p5"' in html and 'id="hit1-p3"' not in html  # only the evidence page is added
 
 
@@ -144,10 +153,10 @@ def test_rail_lists_every_piece_of_evidence_and_jumps_to_its_page(docs, tmp_path
     html = _view(capsys, "1", "--quote", "system outline", "--quote", "config --force skips checks", "--quote", "書かれていない文")
     rail = html[html.index('<nav class="rail"') : html.index("</nav>")]
     assert '<a class="to-answer" href="#answer">' in rail and 'id="answer"' in html
-    links = re.findall(r'<a class="item" href="#([^"]+)" title="[^"]*"><span class="pg">([^<]*)</span>', rail)
-    assert links == [("hit1-p1", "p.1"), ("hit1-p3", "p.3")]
-    assert all(f'id="{target}"' in html for target, _ in links)  # every link lands on a page
-    assert "位置不明" in rail  # the quote that was not found is listed, without a link
+    links = re.findall(r'<a class="item st-ok" href="#([^"]+)" title="[^"]*" data-ev="\d+"><span class="pg"><span class="no">(\d)</span>([^<]*)</span>', rail)
+    assert links == [("ev1-spot", "1", "p.1"), ("ev2-spot", "2", "p.3")]
+    assert all(f'id="{target}"' in html for target, _, _ in links)  # every link lands on its frame
+    assert '<span class="no">3</span>見つかりません' in rail  # the quote that was not found is listed, without a link
 
     plain = _view(capsys, "1")  # one hit and nothing to cite: no rail
     assert '<nav class="rail"' not in plain and 'class="layout"' in plain
@@ -176,8 +185,8 @@ def test_closeup_of_the_answer_heads_the_page(docs, tmp_path, capsys, monkeypatc
     assert "--force で検査を飛ばす" in hero and "設計書.pdf" in hero
     # the hit is p.2 but the quoted sentence is on p.3: the source points there, that page is
     # added below the hit page, and the close-up and the page number jump to it
-    assert '<a class="closeup" href="#hit1-p3" ' in hero and '<a href="#hit1-p3">p.3</a>' in hero
-    assert "#page=3" in hero
+    assert '<a class="closeup" href="#ev1-spot" ' in hero and '<a href="#ev1-spot">p.3</a>' in hero
+    assert "#page=3" in hero and 'id="ev1-spot"' in _figure(html, "hit1-p3")
     assert html.index('id="hit1-p2"') < html.index('id="hit1-p3"')
     # the evidence page is told apart from the hit page, and the documents have their own heading
     assert '<figure class="page has-evidence" id="hit1-p3"' in html and '<figure class="page is-hit" id="hit1-p2"' in html
@@ -204,7 +213,7 @@ def test_each_view_is_kept_and_listed_in_the_history(docs, tmp_path, capsys, mon
     _search(docs, tmp_path, capsys, monkeypatch, "config")
     paths = []
     for q in ("config とは？", "backup とは？", "<script>x</script>"):
-        assert main(["view", "--no-open", "--title", q, "--answer", f"{q} の答え"]) == 0
+        assert main(["view", "--title", q, "--answer", f"{q} の答え"]) == 0
         paths.append(capsys.readouterr().out.strip())
     assert len(set(paths)) == 3
     folder = tmp_path / "cli" / "views"
@@ -266,10 +275,10 @@ def test_word_hit_is_shown_from_its_pdf_rendition(docs, tmp_path, capsys, monkey
     _search(docs, tmp_path, capsys, monkeypatch, "config", "--ext", "docx", "--per-file", "1")
     html = _view(capsys, "1", "--quote=--force")
     assert '<figure class="page is-hit has-evidence" id="hit1-p2"' in html  # the hit page also holds the quote
-    assert '<span class="tag ev-tag">根拠</span><span class="tag hit-tag">ヒットしたページ</span>' in html
+    assert '<span class="tag ev-tag">根拠</span><span class="tag hit-tag">検索語のあるページ</span>' in html
     assert "ページは Word で PDF にしたときの番号です" in html
     hero = html[html.index('<section class="answer"') : html.index("</section>")]
-    assert '<a class="closeup" href="#hit1-p2" ' in hero
+    assert '<a class="closeup" href="#ev1-spot" ' in hero and 'id="ev1-spot"' in _figure(html, "hit1-p2")
     assert "PDF にしたものをこのページで開く" in hero
     # Word and Excel files are never linked (the browser would download a copy); the path is offered for copying
     assert not re.search(r'href="file:[^"#]*\.(docx|xlsx)"', html)
@@ -378,7 +387,7 @@ def test_a_quote_that_departs_from_the_document_is_not_shown_as_found(tmp_path, 
     assert "at most 5 times" in hero  # the document's own sentence, to compare with
     assert "引用をコピー" not in hero and 'has-evidence"' not in html  # nothing to cite, no page marked as evidence
     rail = html[html.index('<nav class="rail"') : html.index("</nav>")]
-    assert "原文と不一致" in rail
+    assert "途中まで一致" in rail
 
 
 def test_the_same_question_shown_again_is_listed_once(docs, tmp_path, capsys, monkeypatch):
@@ -386,10 +395,28 @@ def test_the_same_question_shown_again_is_listed_once(docs, tmp_path, capsys, mo
 
     _search(docs, tmp_path, capsys, monkeypatch, "config")
     for _ in range(3):
-        _view(capsys, "1", "--title", "config とは？", "--answer", "設定を検証する")
-    _view(capsys, "1", "--title", "config とは？", "--answer", "別の答え")
+        _shown(capsys, "1", "--title", "config とは？", "--answer", "設定を検証する")
+    _shown(capsys, "1", "--title", "backup とは？", "--answer", "退避する")
+    _shown(capsys, "1", "--title", "config とは？", "--answer", "別の答え")  # asked again later, put otherwise
     history = json.loads((tmp_path / "cli" / "views" / "history.json").read_text(encoding="utf-8"))
-    assert [h["answer"] for h in history] == ["別の答え", "設定を検証する"]
+    assert [(h["title"], h["answer"]) for h in history] == [("config とは？", "別の答え"), ("backup とは？", "退避する")]
+
+
+def test_a_page_written_only_for_its_path_stays_out_of_the_history(docs, tmp_path, capsys, monkeypatch):
+    import json
+
+    _search(docs, tmp_path, capsys, monkeypatch, "config")
+    _shown(capsys, "1", "--title", "見た質問")
+    _view(capsys, "1", "--title", "見ていない質問")  # --no-open: nobody saw it
+    history = json.loads((tmp_path / "cli" / "views" / "history.json").read_text(encoding="utf-8"))
+    assert [h["title"] for h in history] == ["見た質問"]
+    assert "見ていない質問" not in (tmp_path / "cli" / "views" / "index.html").read_text(encoding="utf-8")
+
+
+def _shown(capsys, *args) -> str:
+    """A view opened as the user would see it (the window is a stand-in, see no_office_export)."""
+    assert main(["view", *args]) == 0
+    return open(capsys.readouterr().out.strip(), encoding="utf-8").read()
 
 
 def test_page_images_go_to_the_evidence_before_the_neighbours_of_earlier_hits(tmp_path, capsys, monkeypatch):

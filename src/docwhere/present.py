@@ -43,7 +43,8 @@ def show_page(db: Path, build, title: str, options, open_it: bool) -> str:
         except OSError as e:  # e.g. a key file that is not this user's
             print(f"docwhere: the page was not signed, so the window will not run its reader: {e}", file=sys.stderr)
 
-    out = save_view(db.with_name("views"), page, title, options.answer, sign=sign)
+    # a page written only for its path is not one the user saw: it stays out of the history
+    out = save_view(db.with_name("views"), page, title, options.answer, sign=sign, listed=open_it)
     if not open_it:
         return str(out)
     if not options.browser and window.mode(db) == "window":

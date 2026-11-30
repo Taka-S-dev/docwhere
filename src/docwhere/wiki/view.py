@@ -16,14 +16,21 @@ from docwhere.viewer import (
     PAGE_TEMPLATE,
     RESULT_BODY,
     STATIC_CSP,
+    STATUS,
     STYLE,
+    _markdown,
     _note_html,
     answer_section,
+    divergence,
     esc,
-    fold_marks,
-    quote_probe,
+    evidence_attrs,
+    number_html,
+    partial_html,
+    quote_match,
     rail_label,
     section_html,
+    status_badge,
+    status_of,
 )
 from docwhere.wiki import Page
 
@@ -60,12 +67,13 @@ def build_wiki_html(
         return next((row["id"] for row in rows if row["crumb"] == hit["crumb"]), 0 if rows else None)
 
     owns = {hit["n"]: own_section(hit) for hit in hits}
-    evidence = [{**_locate(q, hits, sections, owns), "note": note} for q, note in steps]
+    evidence = [{**_locate(q, hits, sections, owns), "note": note, "no": no} for no, (q, note) in enumerate(steps, 1)]
     shown_title = title or " ".join(terms)
-    answer_html = _answer(answer, evidence)
+    answer_html = _answer(answer, evidence, shown_title)
     rail = _rail(bool(answer_html), evidence, hits)
     cards = [_card(hit, pages.get((hit["wiki"], hit["page_id"])), sections.get((hit["wiki"], hit["page_id"])) or [],
-                   owns[hit["n"]], context, quotes, {ev["section_id"] for ev in evidence if ev["hit"] is hit}) for hit in hits]
+                   owns[hit["n"]], context, quotes,
+                   {ev["section_id"] for ev in evidence if ev["hit"] is hit and ev["match"] == "exact"}) for hit in hits]
     body = RESULT_BODY.format(
         layout="layout has-rail" if rail else "layout",
         rail=rail,
@@ -83,21 +91,32 @@ def _target(hit: dict, section_id: int | None) -> str:
 
 
 def _locate(quote: str, hits: list[dict], sections: dict, owns: dict) -> dict:
-    """The hit and section whose text holds ``quote`` (its start, as for local files); the
-    hit's own section is preferred, then the rest of its page, then the other pages."""
-    probe = fold_marks(quote_probe(quote).lower())
-    candidates = []
+    """The hit and section whose text holds the whole of ``quote``, as for local files; the hit's
+    own section is preferred, then the rest of its page, then the other pages. When none holds
+    all of it, the one holding the longest start of it, as a quote that goes on otherwise."""
+    best = None
     for hit in hits:
         rows = sections.get((hit["wiki"], hit["page_id"])) or []
         own = owns[hit["n"]]
-        ordered = sorted(rows, key=lambda r: (r["id"] != own, abs(r["id"] - (own or 0))))
-        candidates += [(hit, row) for row in ordered]
-    for hit, row in candidates:
-        if probe and probe in fold_marks(row["body"].lower()):
-            target = _target(hit, row["id"])
-            return {"quote": quote, "hit": hit, "section": row["crumb"], "section_id": row["id"], "target": target,
-                    "fragment": row["fragment"]}
-    return {"quote": quote, "hit": None, "section": "", "section_id": None, "target": "", "fragment": ""}
+        for row in sorted(rows, key=lambda r: (r["id"] != own, abs(r["id"] - (own or 0)))):
+            state, shared = quote_match(quote, row["body"])
+            if state == "exact":
+                return _found(quote, hit, row, "exact")
+            if state == "partial" and (best is None or shared > best[0]):
+                best = (shared, hit, row)
+    if best is not None:
+        _, hit, row = best
+        ev = _found(quote, hit, row, "partial")
+        ev["parts"] = divergence(quote, row["body"])
+        ev["actual"] = "".join(ev["parts"]["text"]) if ev["parts"] else ""
+        return ev
+    return {"quote": quote, "hit": None, "section": "", "section_id": None, "target": "", "fragment": "",
+            "match": "", "parts": None, "actual": ""}
+
+
+def _found(quote: str, hit: dict, row: dict, match: str) -> dict:
+    return {"quote": quote, "hit": hit, "section": row["crumb"], "section_id": row["id"], "target": _target(hit, row["id"]),
+            "fragment": row["fragment"], "match": match, "parts": None, "actual": ""}
 
 
 def _url(hit: dict, fragment: str) -> str:
@@ -119,7 +138,7 @@ def _readable(url: str) -> str:
 def _open_controls(url: str) -> str:
     """In the window a button (the bridge opens the page in the browser); in a browser tab,
     where the page has no script, a plain link."""
-    return (f'<button type="button" class="open-wiki" data-live hidden data-open-url="{esc(url)}">ブラウザで開く</button>'
+    return (f'<button type="button" class="open-wiki" data-live hidden data-open-url="{esc(url)}">wiki で開く</button>'
             f'<a class="open-wiki" data-static href="{esc(url)}" target="_blank" rel="noopener noreferrer">wiki で開く</a>')
 
 
@@ -132,29 +151,42 @@ def _citation(ev: dict) -> str:
     return f"「{ev['quote']}」（{'、'.join(where)}）"
 
 
-def _answer(answer: str, evidence: list[dict]) -> str:
+def _answer(answer: str, evidence: list[dict], title: str = "") -> str:
     if not (answer or evidence):
         return ""
     flow = any(ev.get("note") for ev in evidence)
-    items = []
+    items, cited = [], []
     for step, ev in enumerate(evidence, 1):
+        ev.setdefault("no", step)
+        ev.setdefault("match", "exact" if ev["hit"] is not None else "")
         hit = ev["hit"]
         lead = _note_html(ev, step) if flow else ""
+        head = f"{number_html(ev)}{status_badge(ev)}"
         if hit is None:
-            items.append('<div class="evidence"><p class="missing">読んだページの中で位置を特定できませんでした。</p>'
-                         f'<div>{lead}<blockquote>{esc(ev["quote"])}</blockquote></div></div>')
+            items.append(f'<div class="evidence st-none"{evidence_attrs(ev, "")}><p class="source">{head}</p>'
+                         f'<div>{lead}<p class="missing">読んだページの中で位置を特定できませんでした。</p>'
+                         f'<blockquote>{esc(ev["quote"])}</blockquote></div></div>')
+            cited.append(f"「{ev['quote']}」（資料に見つかりません）")
             continue
         section = ev["section"].split(" > ", 1)[1] if " > " in ev["section"] else ""
         parts = [f'<span class="file">{esc(hit["title"])}</span>']
         if section:
             parts.append(f'<a href="#{ev["target"]}">{esc(section)}</a>')
+        attrs = evidence_attrs(ev, "、".join(p for p in (f"社内 wiki「{hit['title']}」", section) if p))
+        cls = STATUS[status_of(ev)][0]
+        if ev["match"] == "partial":
+            source = f'<p class="source">{head}{"".join(parts)}{_open_controls(_url(hit, ev["fragment"]))}</p>'
+            items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{partial_html(ev)}</div></div>')
+            cited.append(f"{_citation(ev)}（途中まで一致）")
+            continue
         button = f'<button type="button" class="cite" data-live hidden data-cite="{esc(_citation(ev))}">引用をコピー</button>'
-        source = f'<p class="source">{"".join(parts)}{_open_controls(_url(hit, ev["fragment"]))}{button}</p>'
+        source = f'<p class="source">{head}{"".join(parts)}{_open_controls(_url(hit, ev["fragment"]))}{button}</p>'
         shown = f'<a class="quote" href="#{ev["target"]}"><blockquote>{esc(ev["quote"])}</blockquote></a>'
-        items.append(f'<div class="evidence">{source}<div>{lead}{shown}</div></div>' if flow
-                     else f'<div class="evidence">{source}{shown}</div>')
+        items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{shown}</div></div>')
+        cited.append(_citation(ev))
     text = answer or evidence[0]["quote"]
-    return answer_section(text, evidence, items, flow and bool(answer))
+    return answer_section(text, evidence, items, flow and bool(answer), is_answer=bool(answer),
+                          markdown=_markdown(title, answer, cited))
 
 
 def _rail(has_answer: bool, evidence: list[dict], hits: list[dict]) -> str:
@@ -165,10 +197,15 @@ def _rail(has_answer: bool, evidence: list[dict], hits: list[dict]) -> str:
         items = []
         for ev in evidence:
             quote = rail_label(ev)
+            no = f'<span class="no">{ev.get("no") or ""}</span>'
+            cls = STATUS[status_of(ev)][0]
             if ev["hit"] is None:
-                items.append(f'<li><span class="item unplaced"><span class="pg">位置不明</span><span class="q">{esc(quote)}</span></span></li>')
+                items.append(f'<li><span class="item unplaced st-{cls}"><span class="pg">{no}見つかりません</span>'
+                             f'<span class="q">{esc(quote)}</span></span></li>')
                 continue
-            items.append(f'<li><a class="item" href="#{ev["target"]}"><span class="pg">{esc(ev["hit"]["title"])}</span>'
+            where = "途中まで一致" if ev.get("match") == "partial" else ev["hit"]["title"]
+            items.append(f'<li><a class="item st-{cls}" href="#{ev["target"]}" data-ev="{ev.get("no") or 0}">'
+                         f'<span class="pg">{no}{esc(where)}</span>'
                          f'<span class="q">{esc(quote)}</span><span class="sec">{esc(ev["section"].split(" > ")[-1])}</span></a></li>')
         parts.append(f'<h2>根拠</h2><ol class="evidence-list">{"".join(items)}</ol>')
     if len(hits) > 1:

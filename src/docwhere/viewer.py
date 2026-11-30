@@ -36,6 +36,7 @@ TERM_COLOR = (0.74, 0.85, 1.0)  # pale blue wash when no answer is marked
 TERM_UNDERLINE = (0.12, 0.31, 0.55)  # manual blue, once the answer is marked
 QUOTE_COLOR = (1.0, 0.76, 0.1)  # highlighter
 QUOTE_BORDER = (0.75, 0.42, 0.0)
+PARTIAL_COLOR = (1.0, 0.9, 0.62)  # the start of a quote that goes on otherwise: a fainter highlighter
 MIN_QUOTE_LINE = 8  # a line this long that lies inside a multi-line quote is part of it
 CLOSEUP_DPI = 220  # the close-up is a narrow strip, so it can be sharp and still small
 CLOSEUP_MARGIN = 26  # points shown above and below the answer: a strip of a few lines, not a page
@@ -52,6 +53,8 @@ def render_page(
     source=None,
     circles: list = (),
     around: list = (),
+    partial: list[str] = (),
+    occurrence: int | None = None,
 ) -> bytes:
     """Page ``page_no`` (1-based) of a PDF with ``terms`` marked and each ``quotes`` highlighted.
     Each of ``circles`` (a figure's rectangle) is ringed; with ``closeup`` and no quotes the
@@ -62,6 +65,10 @@ def render_page(
     the quotes is rendered (LookupError when none is on the page). The marks are added to
     an in-memory copy only; the file is never written. ``source`` is the PDF already open,
     for callers that keep it open: the page is copied out of it so it stays unmarked.
+
+    ``partial`` are the starts of quotes that go on otherwise than the document: marked more
+    faintly and framed with a dashed line, so they are not taken for evidence. ``occurrence``
+    picks which of several places a quote is found the close-up is cut around.
     """
     import pymupdf
 
@@ -78,7 +85,8 @@ def render_page(
             raise LookupError(f"{Path(path).name} has no page {page_no}")
         page = doc[page_no - 1]
         quote_rects = _find(page, quotes)
-        if closeup and not quote_rects and not circles:
+        partial_rects = _find(page, partial)
+        if closeup and not quote_rects and not partial_rects and not circles:
             raise LookupError(f"the quote is not on p.{page_no}")
         for rects in _find(page, terms):
             for rect in rects:
@@ -95,6 +103,15 @@ def render_page(
             frame.set_colors(stroke=QUOTE_BORDER)
             frame.set_border(width=1.2)
             frame.update()
+        for rects in partial_rects:
+            for rect in rects:
+                mark = page.add_highlight_annot(rect)
+                mark.set_colors(stroke=PARTIAL_COLOR)
+                mark.update()
+            frame = page.add_rect_annot(_union(rects) + (-3, -3, 3, 3))
+            frame.set_colors(stroke=QUOTE_BORDER)
+            frame.set_border(width=1.2, dashes=[3, 2])
+            frame.update()
         rings = [_ring(pymupdf.Rect(r)) & page.rect for r in circles]
         for rect in rings:
             ring = page.add_circle_annot(rect)
@@ -103,8 +120,10 @@ def render_page(
             ring.update()
         clip = None
         if closeup:
-            if quote_rects:
-                around, margin = _union([r for rects in quote_rects for r in rects]), CLOSEUP_MARGIN
+            if chosen := quote_rects or partial_rects:
+                if occurrence is not None and 0 <= occurrence < len(chosen):
+                    chosen = [chosen[occurrence]]
+                around, margin = _union([r for rects in chosen for r in rects]), CLOSEUP_MARGIN
             else:  # a figure: the ring and the caption
                 around, margin = _union(rings + [pymupdf.Rect(r) for r in around]), 10
             # the full width of the text column (or of the ring, when wider), so no line is cut short
@@ -276,21 +295,28 @@ def build_html(
         if text:
             steps.append((kind, text, note))
     quotes = [t for k, t, _ in steps if k == "quote"]
+    # a quoted table row is looked for on the page by its cells too, as the page shows it
+    page_quotes = list(dict.fromkeys(v for q in quotes for v in ((q, _plain(q)) if is_row(q) else (q,))))
     images_left = MAX_PAGE_IMAGES
-    rendered: dict[tuple[str, int], str] = {}
+    rendered: dict[tuple[str, int], tuple | None] = {}  # (pdf, page) -> (data URI, width, height)
+    failed: set[tuple[str, int]] = set()  # pages that could not be drawn: the file moved or changed
     circles: dict[tuple[str, int], list] = {}  # (pdf, page) -> the figures given as evidence there
+    starts: list[str] = []  # the starts of quotes that go on otherwise, framed dashed on their pages
 
-    def page_image(path: str, p: int, hit_terms: list[str]) -> str:
+    def page_image(path: str, p: int, hit_terms: list[str]) -> tuple | None:
         nonlocal images_left
         key = (path, p)
         if key not in rendered and images_left > 0:
             images_left -= 1
             try:
-                rendered[key] = _data_uri(render_page(path, p, hit_terms, VIEW_DPI, "jpeg", quotes,
-                                                      circles=circles.get(key, ())))
+                data = render_page(path, p, hit_terms, VIEW_DPI, "jpeg", page_quotes, circles=circles.get(key, ()), partial=starts)
+                rendered[key] = (_data_uri(data), *_jpeg_size(data))
+            except LookupError:
+                rendered[key] = None  # past the last page
             except Exception:
-                rendered[key] = ""  # past the last page, or the file changed since indexing
-        return rendered.get(key, "")
+                rendered[key] = None
+                failed.add(key)  # the file moved or changed since indexing
+        return rendered.get(key)
 
     from docwhere.rendition import Excerpts
 
@@ -301,77 +327,101 @@ def build_html(
     for hit in hits:
         cards_by_path.setdefault(hit["path"], hit)
     evidence = []
-    for kind, text, note in steps:
+    for no, (kind, text, note) in enumerate(steps, 1):
         ev = _locate(index, text, hits, cards_by_path) if kind == "quote" else _locate_figure(text, hits, cards_by_path)
-        ev["note"] = note
+        ev["note"], ev["no"] = note, no
         evidence.append(ev)
         if found is not None:
             found.append((kind, text, "missing" if ev["hit"] is None else "partly" if ev["match"] == "partial" else "found"))
         if ev.get("rect") and ev["hit"] is not None:
             circles.setdefault((ev["hit"]["pdf"], ev["page"]), []).append(ev["rect"])
-    evidence_pages: dict[int, set[int]] = {}
+    starts += [ev["start"] for ev in evidence if ev["match"] == "partial" and ev["start"]]
+    # the pages each piece of evidence adds to its card: framed as evidence, framed dashed as a
+    # quote that departs from the document, or shown without a frame (the section holds the
+    # quote, but where on the page could not be found)
+    page_kinds: dict[int, dict[int, str]] = {}
     evidence_rows: dict[int, set[tuple[str, int]]] = {}
     for ev in evidence:
-        if ev["match"] == "partial":
-            continue  # its page is linked to, but is not marked as evidence
-        if ev["hit"] is not None and ev["page"]:
-            evidence_pages.setdefault(ev["hit"]["n"], set()).add(ev["page"])
-        if ev["hit"] is not None and ev["row"]:
-            evidence_rows.setdefault(ev["hit"]["n"], set()).add(ev["row"])
+        if ev["hit"] is None:
+            continue
+        n = ev["hit"]["n"]
+        if ev["row"] and ev["match"] != "partial":
+            evidence_rows.setdefault(n, set()).add(ev["row"])
+        if ev["page"]:
+            kind = "partial" if ev["match"] == "partial" else "evidence" if ev["drawn"] else "plain"
+            kinds = page_kinds.setdefault(n, {})
+            if KIND_RANK[kind] > KIND_RANK.get(kinds.get(ev["page"], ""), -1):
+                kinds[ev["page"]] = kind
 
     # Only MAX_PAGE_IMAGES pages are drawn. They go to the pages holding the evidence first, then
     # to each hit's own page, and what is left to the pages either side: taken in the order of
     # the hits, the neighbours of the first hits used them up and a later hit's evidence had none.
     paged = [h for h in hits if h["anchor"].get("page") and h.get("pdf")]
     for hit in paged:
-        for p in sorted(evidence_pages.get(hit["n"], ())):
+        for p in sorted(page_kinds.get(hit["n"], ())):
             page_image(hit["pdf"], p, hit["terms"])
     for hit in paged:
         page_image(hit["pdf"], hit["anchor"]["page"], hit["terms"])
     undrawn = 0
 
+    spots: dict[tuple[str, int], list[dict]] = {}  # (pdf, page) -> the evidence framed there
+    for ev in evidence:
+        if ev["hit"] is not None and ev["page"] and ev.get("spot") and ev["hit"].get("pdf"):
+            spots.setdefault((ev["hit"]["pdf"], ev["page"]), []).append(ev)
+    figure_of: dict[tuple[str, int], str] = {}  # (pdf, page) -> id of the one figure that shows it
     targets: dict[int, str] = {}  # hit number -> id of its hit page (or row) in this document
-    shown: dict[int, set] = {}
+    shown_rows: dict[int, set] = {}
     cards = []
     for hit in hits:
         page, n = hit["anchor"].get("page"), hit["n"]
         wanted = set()
         if page and hit.get("pdf"):
-            wanted = set(page_range(page, pages)) | evidence_pages.get(n, set())
-        page_images = [(p, src) for p in sorted(wanted) if (src := page_image(hit["pdf"], p, hit["terms"]))]
+            wanted = set(page_range(page, pages)) | set(page_kinds.get(n, {}))
+        page_images, elsewhere = [], []
+        for p in sorted(wanted):
+            if (hit["pdf"], p) in figure_of:  # a page another hit of the same file already shows
+                elsewhere.append((p, figure_of[(hit["pdf"], p)]))
+            elif image := page_image(hit["pdf"], p, hit["terms"]):
+                page_images.append((p, image))
+                figure_of[(hit["pdf"], p)] = _page_id(hit, p)
         undrawn += sum(1 for p in wanted if (hit["pdf"], p) not in rendered)
-        shown[n] = {p for p, _ in page_images}
-        targets[n] = _page_id(hit, page) if page in shown[n] else f"hit{n}"
+        targets[n] = figure_of.get((hit.get("pdf"), page), f"hit{n}") if page else f"hit{n}"
         sheet = ""
         if _is_sheet(hit) and "row" in hit["anchor"]:
             rows = {(hit["anchor"]["sheet"], hit["anchor"]["row"])} | evidence_rows.get(n, set())
             sheet = _sheet_excerpt(index, hit, rows, quotes)
-            shown[n] |= rows
+            shown_rows[n] = rows
             targets[n] = _row_id(hit, hit["anchor"]["sheet"], hit["anchor"]["row"])
-        cards.append(_card(index, hit, page_images, context, quotes, sheet, evidence_pages.get(n, set()), excerpts))
+        reason = "" if page_images or elsewhere else _text_only_reason(hit, wanted, rendered, failed)
+        cards.append(_card(index, hit, page_images, context, quotes, sheet, page_kinds.get(n, {}), excerpts,
+                           page_quotes=page_quotes, starts=starts, spots=spots, elsewhere=elsewhere, reason=reason))
     for ev in evidence:
-        if ev["hit"] is not None:
-            n = ev["hit"]["n"]
-            if ev["row"] and ev["row"] in shown[n]:
-                ev["target"] = _row_id(ev["hit"], *ev["row"])
-            elif ev["page"] in shown[n]:
-                ev["target"] = _page_id(ev["hit"], ev["page"])
-            else:
-                ev["target"] = f"hit{n}"
+        if ev["hit"] is None:
+            continue
+        n = ev["hit"]["n"]
+        figure = figure_of.get((ev["hit"].get("pdf"), ev["page"])) if ev["page"] else None
+        if ev["row"] and ev["row"] in shown_rows.get(n, ()):
+            ev["target"] = _row_id(ev["hit"], *ev["row"])
+        elif figure:
+            # straight to the frame on the page, not to the top of the page
+            ev["target"] = f"ev{ev['no']}-spot" if ev.get("spot") else figure
+        else:
+            ev["target"] = f"hit{n}"
 
     from docwhere.settings import cite_mode
 
     cite = (cite_mode(index.path), index.root_paths())  # how a source names its file
-    answer_html = _answer_html(answer, evidence, excerpts, cite)
-    rail = _rail_html(bool(answer_html), evidence, hits, targets)
     shown_title = title or " ".join(terms)
+    answer_html = _answer_html(answer, evidence, excerpts, cite, shown_title)
+    files = len(cards_by_path)
+    rail = _rail_html(bool(answer_html), evidence, hits, targets, files)
     body = RESULT_BODY.format(
         layout="layout has-rail" if rail else "layout",
         rail=rail,
         title=esc(shown_title),
         query=f'<span>検索語 {esc(" ".join(terms))}</span><span>{esc(time.strftime("%Y-%m-%d %H:%M"))}</span>',
         answer=_reading_html(reading) + _undrawn_html(undrawn) + answer_html,
-        cards=(f'<h2 class="region">資料 {len(hits)} 件</h2>' + "".join(cards)) if cards
+        cards=(f'<h2 class="region">{_files_label(files, len(hits))}</h2>' + "".join(cards)) if cards
         else '<p class="empty">一致する箇所はありませんでした。言い方を変えて検索し直してください。</p>',
     )
     if excerpts is not None:
@@ -379,11 +429,55 @@ def build_html(
     return PAGE_TEMPLATE.format(csp=STATIC_CSP, title=esc(shown_title), style=STYLE, body=body)
 
 
-def save_view(folder: Path, page: str, title: str, answer: str, sign=None) -> Path:
+KIND_RANK = {"plain": 0, "partial": 1, "evidence": 2}  # one page holding several pieces is shown as the strongest
+
+
+def _files_label(files: int, places: int) -> str:
+    """「資料 3 件」, or with the places counted too when some file has more than one."""
+    return f"資料 {files} 件" if files == places else f"資料 {files} 件（該当 {places} か所）"
+
+
+def _text_only_reason(hit: dict, wanted: set, rendered: dict, failed: set) -> str:
+    """Why a hit that has pages is shown as its text only, so the missing picture is not taken
+    for a page without one."""
+    from docwhere.rendition import SLIDE_EXTS, WORD_EXTS
+
+    ext = Path(hit["path"]).suffix.lower()
+    if ext in WORD_EXTS | SLIDE_EXTS and not hit.get("pdf"):
+        return "この資料は PDF にできなかったので、ページの画像はありません。文字だけを表示しています。"
+    if not (hit.get("pdf") and wanted):
+        return ""
+    keys = {(hit["pdf"], p) for p in wanted}
+    if keys & failed:
+        return "PDF を読めませんでした（検索のあとで移動・変更された可能性があります）。文字だけを表示しています。"
+    if any(key not in rendered for key in keys):
+        return f"ページの画像は {MAX_PAGE_IMAGES} 枚までのため、この資料は文字だけを表示しています。"
+    return "このページは今の PDF にありません（検索のあとで更新された可能性があります）。文字だけを表示しています。"
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int]:
+    """The width and height of a JPEG, read from its frame header; (0, 0) when it has none."""
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01, 0xFF) or 0xD0 <= marker <= 0xD7:
+            i += 1 if marker == 0xFF else 2
+            continue
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+        i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    return 0, 0
+
+
+def save_view(folder: Path, page: str, title: str, answer: str, sign=None, listed: bool = True) -> Path:
     """Write ``page`` as a new file in ``folder`` and add it to the history page there.
 
     ``sign(path)``, when given, signs each page written (see window.sign_page) so the
     docwhere window will run its reader on it; signatures go with their pages when pruned.
+    A page not ``listed`` (one written only for its path, never shown) is kept out of the history.
 
     Every view gets its own file, so an earlier question's page stays open in its browser tab
     while the next one opens in a new tab. Older pages are pruned per VIEW_RETENTION.
@@ -396,15 +490,20 @@ def save_view(folder: Path, page: str, title: str, answer: str, sign=None) -> Pa
     out.write_text(page, encoding="utf-8")
     prune(folder, VIEW_PATTERN, **VIEW_RETENTION)
 
+    if not listed:
+        if sign is not None:
+            sign(out)
+        _drop_orphan_signatures(folder)
+        return out
     log = folder / "history.json"
     try:
         history = json.loads(log.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         history = []
-    # The same question shown again (a quote reworded, a page added) takes the place of its last
-    # showing: listed one after another, they push the other questions out of the history.
-    if history and (history[0].get("title"), history[0].get("answer")) == (title, answer):
-        history.pop(0)
+    # The same question shown again (a quote reworded, a page added, the answer put otherwise)
+    # takes the place of its earlier showing: listed again and again, it pushes the other
+    # questions out of the history.
+    history = [h for h in history if h.get("title") != title]
     history.insert(0, {"file": out.name, "title": title, "answer": answer, "when": time.strftime("%Y-%m-%d %H:%M")})
     history = [h for h in history if (folder / Path(h["file"]).name).exists()]
     log.write_text(json.dumps(history, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -420,10 +519,14 @@ def save_view(folder: Path, page: str, title: str, answer: str, sign=None) -> Pa
     if sign is not None:
         sign(out)
         sign(folder / "index.html")
+    _drop_orphan_signatures(folder)
+    return out
+
+
+def _drop_orphan_signatures(folder: Path) -> None:
     for signature in folder.glob("*.sig"):
         if not signature.with_suffix("").exists():
             signature.unlink(missing_ok=True)
-    return out
 
 
 def prune(folder: Path, pattern: str, min_keep: int, max_keep: int, max_age: float, max_bytes: int) -> int:
@@ -552,40 +655,53 @@ def _locate(index: Index, quote: str, hits: list[dict], cards_by_path: dict[str,
         if not (page and hit.get("pdf")):
             continue
         for p in (page, page + 1, page - 1):
-            if image := _closeup(hit, p, quote):
-                return _evidence(quote, cards_by_path[hit["path"]], p, _section_on(hits, hit, p), image)
-    # Sections are found by the start of the quote, so each is then held against the whole of it:
-    # a quote that starts as the document does and goes on otherwise is not what the document says.
-    rows = _sections_containing(index, quote, list(cards_by_path))
-    whole = [row for row in rows if quote_in(quote, row["body"])]
-    for row in (whole or rows)[:1]:
-        card = cards_by_path[row["path"]]
-        crumb = row["crumb"] or row["title"]
-        anchor = _anchor_of_line(row, quote)
-        if _is_sheet(card) and "row" in anchor:
-            where = (anchor["sheet"], anchor["row"])
-            ev = _evidence(quote, card, None, crumb, "", where)
-            ev["table"] = _sheet_table(card, {where}, _header_rows(json.loads(row["anchors"])), [quote], context=0, ids=False)
-            return ev if whole else _partly(ev, row, quote)
-        page = anchor.get("page")
-        if page is None and card.get("rendered_from"):
-            from docwhere.rendition import page_with
-
-            page = page_with(Path(card["pdf"]), _plain(quote))
-        image = _closeup(card, page, quote) if page and card.get("pdf") and whole else ""
-        ev = _evidence(quote, card, page, crumb, image)
+            if shot := _closeup(hit, p, quote, near=hit["anchor"].get("text", "") if p == page else ""):
+                return _evidence(quote, cards_by_path[hit["path"]], p, _section_on(hits, hit, p), shot)
+    near: dict[str, list[int]] = {}
+    for hit in hits:
+        near.setdefault(hit["path"], []).append(hit.get("chunk_id"))
+    # Every section that starts as the quote does is held against the whole of it: a quote that
+    # starts as the document does and goes on otherwise is not what the document says.
+    found = _sections_holding(index, quote, list(cards_by_path), near)
+    if found is None:
+        return _evidence(quote, None, None, "", {})
+    row, state, shared = found
+    whole = state == "exact"
+    card = cards_by_path[row["path"]]
+    crumb = row["crumb"] or row["title"]
+    anchor = _anchor_at(row, quote, None if whole else shared)
+    if _is_sheet(card) and "row" in anchor:
+        where = (anchor["sheet"], anchor["row"])
+        ev = _evidence(quote, card, None, crumb, {}, where)
+        ev["table"] = _sheet_table(card, {where}, _header_rows(json.loads(row["anchors"])), [quote], context=0, ids=False)
         return ev if whole else _partly(ev, row, quote)
-    return _evidence(quote, None, None, "", "")
+    start = quote if whole else _start_of(quote, shared)
+    page = anchor.get("page")
+    if page is None and card.get("rendered_from"):
+        from docwhere.rendition import page_with
+
+        page = page_with(Path(card["pdf"]), _plain(start))
+    shot = _closeup(card, page, start, partial=not whole) if page and card.get("pdf") else {}
+    ev = _evidence(quote, card, page, crumb, shot)
+    if whole:
+        return ev
+    ev = _partly(ev, row, quote)
+    ev["start"] = start
+    return ev
+
+
+def _start_of(quote: str, shared: int) -> str:
+    """The first ``shared`` characters of ``quote`` as compared (folded), in its own letters."""
+    folded, at = _fold_map(quote)
+    return quote[: at[min(shared, len(at)) - 1] + 1] if shared and at else ""
 
 
 def _partly(ev: dict, row, quote: str) -> dict:
     """``ev`` as a quote only the start of which is in the document: shown beside the
-    document's own line, and not as evidence."""
-    probe = fold_marks(quote_probe(quote).lower())
-    lines = row["body"].split("\n")
-    at = next((i for i, line in enumerate(lines) if probe in fold_marks(line.lower())), None)
+    document's own text, with where the two part marked in both, and not as evidence."""
     ev["match"] = "partial"
-    ev["actual"] = "" if at is None else " ".join(" ".join(lines[at:at + 3]).split())[:PARTIAL_SHOWN_CHARS]
+    ev["parts"] = divergence(quote, row["body"])
+    ev["actual"] = "".join(ev["parts"]["text"]) if ev["parts"] else ""
     return ev
 
 
@@ -596,12 +712,15 @@ def _section_on(hits: list[dict], hit: dict, page: int) -> str:
     return (same[0]["crumb"] or same[0]["title"]) if same else ""
 
 
-def _evidence(quote: str, hit: dict | None, page: int | None, crumb: str, image: str, row: tuple | None = None) -> dict:
+def _evidence(quote: str, hit: dict | None, page: int | None, crumb: str, shot: dict, row: tuple | None = None) -> dict:
+    """One piece of evidence. ``shot`` is its close-up (see _closeup): when there is one, it was
+    found on the page and is framed there (``drawn``) at ``spot``."""
     # the section's own heading is enough here; the card below carries the full path
     return {"quote": quote, "hit": hit, "page": page, "row": row, "section": crumb.split(" > ")[-1],
-            "image": image, "table": "", "target": "", "kind": "quote", "rect": None, "note": "",
+            "image": shot.get("image", ""), "spot": shot.get("rect"), "count": shot.get("count", 0),
+            "drawn": bool(shot.get("image")), "size": shot.get("size"), "table": "", "target": "", "kind": "quote", "rect": None, "note": "",
             # "partial": only the start of the quote is in the document (see _partly)
-            "match": "exact", "actual": ""}
+            "match": "exact", "actual": "", "parts": None, "start": "", "estimated": False, "no": 0}
 
 
 def _locate_figure(spec: str, hits: list[dict], cards_by_path: dict[str, dict]) -> dict:
@@ -615,11 +734,17 @@ def _locate_figure(spec: str, hits: list[dict], cards_by_path: dict[str, dict]) 
     def found(card: dict, page: int, rect, caption=None) -> dict:
         if caption is not None:
             rect = rect | caption  # ring the caption with its figure, rather than cut across it
-        ev = _evidence(shown, card, page, _section_on(hits, card, page), "")
-        ev.update(kind="figure", rect=tuple(rect))
+        ev = _evidence(shown, card, page, _section_on(hits, card, page), {})
+        # a figure named by its caption is the one nearest that caption: a guess, and said to be one
+        ev.update(kind="figure", rect=tuple(rect), drawn=True, estimated=caption is not None)
         try:
-            ev["image"] = _data_uri(render_page(card["pdf"], page, [], CLOSEUP_DPI, "jpeg", closeup=True, circles=[rect],
-                                                around=[caption] if caption is not None else []))
+            with pymupdf.open(card["pdf"]) as doc:
+                box = doc[page - 1].rect
+                ev["spot"] = tuple(round(min(1.0, max(0.0, v)), 4) for v in
+                                   (rect.x0 / box.width, rect.y0 / box.height, rect.x1 / box.width, rect.y1 / box.height))
+                data = render_page(card["pdf"], page, [], CLOSEUP_DPI, "jpeg", closeup=True, circles=[rect],
+                                   around=[caption] if caption is not None else [], source=doc)
+                ev["image"], ev["size"] = _data_uri(data), _jpeg_size(data)
         except UNREADABLE_PDF:
             pass  # the file changed since indexing: the ring still shows on the page below
         return ev
@@ -638,7 +763,7 @@ def _locate_figure(spec: str, hits: list[dict], cards_by_path: dict[str, dict]) 
                 figures = []  # moved or changed since indexing
             if 1 <= k <= len(figures):
                 return found(card, page, figures[k - 1])
-        return {**_evidence(shown, None, None, "", ""), "kind": "figure"}
+        return {**_evidence(shown, None, None, "", {}), "kind": "figure"}
     shown = spec.strip()
     for card in dict.fromkeys(cards_by_path[h["path"]]["path"] for h in paged):
         card = cards_by_path[card]
@@ -651,7 +776,7 @@ def _locate_figure(spec: str, hits: list[dict], cards_by_path: dict[str, dict]) 
                         return found(card, page, *near)
         except UNREADABLE_PDF:
             continue  # moved or changed since indexing: try the next file
-    return {**_evidence(shown, None, None, "", ""), "kind": "figure"}
+    return {**_evidence(shown, None, None, "", {}), "kind": "figure"}
 
 
 SHEET_CONTEXT_ROWS = 3  # rows shown above and below a hit row
@@ -696,21 +821,31 @@ def _sheet_table(
             for lo, hi in _runs(wanted):
                 for r, cells in enumerate(ws.iter_rows(min_row=lo, max_row=hi, values_only=True), lo):
                     values[r] = {c: norm(str(v)) for c, v in enumerate(cells, 1) if v is not None and norm(str(v))}
-            cols = sorted({c for cells in values.values() for c in cells})[:SHEET_MAX_COLS]
-            if not cols:
+            every = sorted({c for cells in values.values() for c in cells})
+            if not every:
                 continue
+            # the columns the marked rows match in are always shown, however far to the right
+            wanted_text = [_folded(t) for t in hit["terms"]] + [_folded(c) for q in quotes for c in (_cells(q) if is_row(q) else [q])]
+            matched = sorted({c for r in marked for c, v in values.get(r, {}).items()
+                              if any(w and (w in _folded(v) or _folded(v) in w) for w in wanted_text)} - set(every[:SHEET_MAX_COLS]))
+            matched = matched[:SHEET_MAX_COLS // 2]
+            cols = sorted(every[:SHEET_MAX_COLS - len(matched)] + matched)
+            hidden = len(every) - len(cols)
             body, previous = [], None
             for r in wanted:
                 if previous is not None and r != previous + 1:
-                    body.append(f'<tr class="gap"><td colspan="{len(cols) + 1}">…</td></tr>')
+                    body.append(f'<tr class="gap"><td colspan="{len(cols) + 1 + bool(hidden)}">…</td></tr>')
                 previous = r
                 cells = values.get(r, {})
                 attrs = ' class="header-row"' if r == header else ""
                 if r in marked:
                     attrs = f' class="hit-row" id="{_row_id(hit, sheet, r)}"' if ids else ' class="hit-row"'
                 tds = "".join(f"<td>{_mark(cells.get(c, ''), hit['terms'], quotes)[0]}</td>" for c in cols)
-                body.append(f'<tr{attrs}><th scope="row">{r}</th>{tds}</tr>')
+                more = '<td class="more"></td>' if hidden else ""
+                body.append(f'<tr{attrs}><th scope="row">{r}</th>{tds}{more}</tr>')
             letters = "".join(f"<th>{_column_letter(c)}</th>" for c in cols)
+            if hidden:
+                letters += f'<th class="more">… 他 {hidden} 列</th>'
             tables.append(
                 f'<figure class="sheet"><figcaption>{esc(sheet)}</figcaption><div class="sheet-scroll">'
                 f'<table><thead><tr><th></th>{letters}</tr></thead><tbody>{"".join(body)}</tbody></table></div></figure>'
@@ -737,26 +872,71 @@ def _column_letter(index: int) -> str:
     return get_column_letter(index)
 
 
-def _closeup(hit: dict, page: int, quote: str) -> str:
-    # a quoted table row reads "項目: 値 / ..." in the index but only as its cells on the page
-    for needle in dict.fromkeys((quote, _plain(quote))):
-        try:
-            return _data_uri(render_page(hit["pdf"], page, hit["terms"], CLOSEUP_DPI, "jpeg", [needle], closeup=True))
-        except Exception:
-            continue  # not on this page, past either end, or the file changed
-    return ""
+def _closeup(hit: dict, page: int, quote: str, near: str = "", partial: bool = False) -> dict:
+    """The close-up of ``quote`` on ``page`` of the hit's PDF as {"image", "rect", "count"}:
+    ``rect`` is where it is on the page (fractions of the page's width and height) and
+    ``count`` how many times the page holds it; {} when it is not on the page.
+
+    A quote found more than once is shown at the place nearest the line ``near`` (the hit's
+    own line), so a short phrase repeated down the page points at the one that was found.
+    With ``partial`` the quote is the start of one that goes on otherwise: framed dashed.
+    """
+    import pymupdf
+
+    try:
+        with pymupdf.open(hit["pdf"]) as doc:
+            if not 1 <= page <= doc.page_count:
+                return {}
+            pg = doc[page - 1]
+            # a quoted table row reads "項目: 値 / ..." in the index but only as its cells on the page
+            for needle in dict.fromkeys((quote, _plain(quote) if is_row(quote) else quote)):
+                if found := _find(pg, [needle]):
+                    break
+            else:
+                return {}
+            k = _nearest(found, _find(pg, [near]) if near else [])
+            box, width, height = _union(found[k]), pg.rect.width or 1, pg.rect.height or 1
+            data = render_page(hit["pdf"], page, hit["terms"], CLOSEUP_DPI, "jpeg", [] if partial else [needle],
+                               closeup=True, source=doc, partial=[needle] if partial else (), occurrence=k)
+    except Exception:
+        return {}  # not on this page, past either end, or the file changed
+    rect = (box.x0 / width, box.y0 / height, box.x1 / width, box.y1 / height)
+    return {"image": _data_uri(data), "rect": tuple(round(min(1.0, max(0.0, v)), 4) for v in rect), "count": len(found),
+            "size": _jpeg_size(data)}
+
+
+def _nearest(found: list[list], near: list[list]) -> int:
+    """Which of ``found`` (each a list of line rectangles) is nearest the first of ``near``."""
+    if len(found) < 2 or not near:
+        return 0
+    line = _union(near[0])
+    middle = (line.y0 + line.y1) / 2
+    return min(range(len(found)), key=lambda i: abs((_union(found[i]).y0 + _union(found[i]).y1) / 2 - middle))
 
 
 PARTIAL_SHOWN_CHARS = 240  # of the document's own text, beside a quote that departs from it
 QUOTE_PROBE_CHARS = 24  # enough of a quote to find its section; the rest may wrap onto the next line
+# A quote is "partly found" when the document holds at least this many of its characters from its
+# start (folded, as compared) and then goes on otherwise; a shorter shared start is chance.
+PARTIAL_MIN_CHARS = 12
+MAX_SCAN_SECTIONS = 20000  # sections of the hit files read in Python when the index cannot be asked
 
 
 def quote_probe(quote: str) -> str:
     """What to look for in the index: the start of the quote, or for a table row quoted as
     "コード: E2041 / 対処: ..." its first cell, since a sheet stores the cells tab-separated."""
-    if " / " in quote and ": " in quote.split(" / ", 1)[0]:
+    if is_row(quote):
         return quote.split(" / ", 1)[0].split(": ", 1)[1][:QUOTE_PROBE_CHARS]
     return quote[:QUOTE_PROBE_CHARS]
+
+
+def is_row(quote: str) -> bool:
+    """Whether ``quote`` is a table row as indexed: "コード: E2041 / 対処: ..."."""
+    return " / " in quote and ": " in quote.split(" / ", 1)[0]
+
+
+def _cells(quote: str) -> list[str]:
+    return [part.split(": ", 1)[-1] for part in quote.split(" / ")]
 
 
 def _folded(text: str) -> str:
@@ -765,36 +945,204 @@ def _folded(text: str) -> str:
     return "".join(fold_marks(unicodedata.normalize("NFKC", text).lower()).split())
 
 
+def _fold_map(text: str) -> tuple[str, list[int]]:
+    """``text`` folded as _folded does it, character by character, with the position in ``text``
+    each folded character comes from: to point at a place found in the folded text."""
+    out, at = [], []
+    for i, ch in enumerate(text):
+        for c in fold_marks(unicodedata.normalize("NFKC", ch).lower()):
+            if not c.isspace():
+                out.append(c)
+                at.append(i)
+    return "".join(out), at
+
+
 def quote_in(quote: str, body: str) -> bool:
     """Whether ``body`` holds the whole quote, not only the start a section is found by. A table
     row quoted as "コード: E2041 / 対処: ..." is held when each of its cells is."""
-    hay = _folded(body)
-    if " / " in quote and ": " in quote.split(" / ", 1)[0]:
-        cells = [part.split(": ", 1)[-1] for part in quote.split(" / ")]
-        return all(_folded(cell) in hay for cell in cells)
+    return _held(quote, _folded(body))
+
+
+def _held(quote: str, hay: str) -> bool:
+    if is_row(quote):
+        return all(_folded(cell) in hay for cell in _cells(quote))
     return _folded(quote) in hay
 
 
-def _sections_containing(index: Index, quote: str, paths: list[str]) -> list:
-    probe = quote_probe(quote)
-    like = probe.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    like = "%" + "".join("_" if c in _AMBIGUOUS else c for c in like) + "%"  # either look-alike matches
+def shared_start(needle: str, hay: str) -> int:
+    """How many characters of ``needle``, from its start, ``hay`` holds in one run (both folded)."""
+    if needle in hay:
+        return len(needle)
+    lo, hi = 0, len(needle) - 1  # a start held means every shorter start is held too
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if needle[:mid] in hay:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def quote_match(quote: str, body: str) -> tuple[str, int]:
+    """("exact", n) when ``body`` holds the whole quote, ("partial", n) when it holds only its
+    first n characters (folded) and then goes on otherwise, ("", n) when not even that."""
+    hay = _folded(body)
+    if _held(quote, hay):
+        return "exact", len(_folded(quote))
+    if is_row(quote):
+        return "", 0  # a row's cells are each looked for; there is no start to share
+    needle = _folded(quote)
+    k = shared_start(needle, hay) if needle[:PARTIAL_MIN_CHARS] in hay else 0
+    return ("partial", k) if PARTIAL_MIN_CHARS <= k < len(needle) else ("", k)
+
+
+def _like(text: str) -> str:
+    """A LIKE pattern for ``text`` anywhere, either look-alike mark matching."""
+    like = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "%" + "".join("_" if c in _AMBIGUOUS else c for c in like) + "%"
+
+
+# The body as the probe is compared with it: no line breaks, cell separators or spaces, since the
+# document wraps (and spaces) a sentence wherever its layout put it.
+_BODY_UNSPACED = "REPLACE(REPLACE(REPLACE(c.body, char(10), ''), char(9), ''), ' ', '')"
+
+
+def _sections_holding(index: Index, quote: str, paths: list[str], near: dict[str, list[int]]) -> tuple | None:
+    """The section of the files ``paths`` that best holds ``quote``, as (row, "exact" | "partial",
+    characters shared); None when no section holds even the start of it.
+
+    Candidates are the sections holding the quote's first characters with the white space
+    taken out of both, so a quote whose start wraps onto the next line in the document is
+    found; every candidate is then held against the whole quote. Sections of the hits (``near``:
+    path -> their section ids) are preferred, then the nearest to them. Case is folded by the
+    index only for ASCII: a quote with other letters that differ only in case is looked for
+    in Python, over at most MAX_SCAN_SECTIONS sections.
+    """
+    if not paths:
+        return None
+    probe = "".join(norm(_cells(quote)[0] if is_row(quote) else quote).split())[:PARTIAL_MIN_CHARS]
+    if not probe:
+        return None
     marks = ",".join("?" * len(paths))
-    return index.db.execute(
-        "SELECT c.crumb, c.title, c.body, c.anchors, f.path FROM chunks c JOIN files f ON f.id = c.file_id"
-        f" WHERE f.path IN ({marks}) AND c.body LIKE ? ESCAPE '\\' ORDER BY c.id LIMIT 5",
-        [*paths, like],
+    select = ("SELECT c.id, c.crumb, c.title, c.body, c.anchors, f.path FROM chunks c JOIN files f ON f.id = c.file_id"
+              f" WHERE f.path IN ({marks})")
+    rows = index.db.execute(f"{select} AND {_BODY_UNSPACED} LIKE ? ESCAPE '\\' ORDER BY c.id", [*paths, _like(probe)]).fetchall()
+    best = _best_of(rows, quote, paths, near)
+    if (best is None or best[1] != "exact") and any(not c.isascii() and c.lower() != c.upper() for c in probe):
+        seen = {row["id"] for row in rows}
+        cursor = index.db.execute(f"{select} ORDER BY c.id", paths)
+        scanned: list = []
+        while len(scanned) < MAX_SCAN_SECTIONS and (batch := cursor.fetchmany(500)):
+            scanned += [row for row in batch if row["id"] not in seen]
+        found = _best_of(scanned, quote, paths, near)
+        if found is not None and (best is None or (found[1] == "exact", found[2]) > (best[1] == "exact", best[2])):
+            best = found
+    return best
+
+
+def quote_in_file(index: Index, file_id: int, quote: str, limit: int = 2000) -> list[tuple]:
+    """The sections of one file holding at least the start of ``quote``, as (row, "exact" |
+    "partial", characters shared, anchor of the line it starts on), white space and line wraps
+    ignored as in a reading view. Rows carry c.id, crumb, title, body, anchors and path."""
+    probe = "".join(norm(_cells(quote)[0] if is_row(quote) else quote).split())[:PARTIAL_MIN_CHARS]
+    if not probe:
+        return []
+    rows = index.db.execute(
+        "SELECT c.id, c.crumb, c.title, c.body, c.anchors, f.path FROM chunks c JOIN files f ON f.id = c.file_id"
+        f" WHERE c.file_id = ? AND {_BODY_UNSPACED} LIKE ? ESCAPE '\\' ORDER BY c.id LIMIT ?",
+        (file_id, _like(probe), limit),
     ).fetchall()
+    found = []
+    for row in rows:
+        state, shared = quote_match(quote, row["body"])
+        if state:
+            found.append((row, state, shared, quote_anchor(row, quote, shared if state == "partial" else None)))
+    return found
 
 
-def _anchor_of_line(row, quote: str) -> dict:
-    """The anchor (page, or sheet and row) of the first line in ``row`` holding the quote."""
-    probe = fold_marks(quote_probe(quote).lower())
+def quote_anchor(row, quote: str, shared: int | None = None) -> dict:
+    """The anchor of the line in ``row`` where ``quote`` (or its first ``shared`` characters)
+    starts, found across line wraps; {} when it is not there."""
+    return _anchor_at(row, quote, shared)
+
+
+def _best_of(rows: list, quote: str, paths: list[str], near: dict[str, list[int]]) -> tuple | None:
+    order = {path: i for i, path in enumerate(paths)}
+
+    def closeness(row) -> tuple:
+        ids = [i for i in near.get(row["path"], ()) if i is not None]
+        return (row["id"] not in ids, order.get(row["path"], len(order)), min((abs(row["id"] - i) for i in ids), default=0))
+
+    exact, partial = [], []
+    for row in rows:
+        state, k = quote_match(quote, row["body"])
+        if state == "exact":
+            exact.append(row)
+        elif state == "partial":
+            partial.append((k, row))
+    if exact:
+        return min(exact, key=closeness), "exact", len(_folded(quote))
+    if partial:
+        k = max(k for k, _ in partial)
+        return min((row for n, row in partial if n == k), key=closeness), "partial", k
+    return None
+
+
+def _anchor_at(row, quote: str, shared: int | None = None) -> dict:
+    """The anchor (page, or sheet and row) of the line where ``quote`` starts in ``row``, found by
+    its place in the folded text of the section, so a quote running over several lines is found
+    too. With ``shared`` only that many characters of its start are looked for."""
     anchors = json.loads(row["anchors"])
-    for i, line in enumerate(row["body"].split("\n")):
-        if probe in fold_marks(line.lower()):
-            return anchors[i] if len(anchors) > 1 and i < len(anchors) else (anchors[0] if anchors else {})
-    return {}
+    lines = row["body"].split("\n")
+    folded = [_folded(line) for line in lines]
+    at = None
+    if is_row(quote):  # the line holding every cell, else the first holding the first one
+        cells = [_folded(c) for c in _cells(quote)]
+        at = next((i for i, line in enumerate(folded) if all(c in line for c in cells)), None)
+        if at is None:
+            at = next((i for i, line in enumerate(folded) if cells[0] in line), None)
+    else:
+        needle = _folded(quote)[:shared] if shared else _folded(quote)
+        start = "".join(folded).find(needle)
+        if start >= 0:
+            for i, line in enumerate(folded):
+                if start < len(line):
+                    at = i
+                    break
+                start -= len(line)
+    if at is None:
+        return {}
+    return anchors[at] if len(anchors) > 1 and at < len(anchors) else (anchors[0] if anchors else {})
+
+
+def divergence(quote: str, text: str) -> dict | None:
+    """Where ``quote`` departs from ``text``, which holds its start: {"quote": (same, differs,
+    rest), "text": (same, differs, rest)}, each part with white space as one space. The part
+    that differs runs up to where the two agree again (three characters in a row), so a word
+    changed in the middle is shown as that word, and a different ending as the ending."""
+    import difflib
+    import re
+
+    fq, qat = _fold_map(quote)
+    ft, tat = _fold_map(text)
+    k = shared_start(fq, ft)
+    if not k or k >= len(fq):
+        return None
+    pos = ft.find(fq[:k])
+    rest_q, rest_t = fq[k:k + 160], ft[pos + k:pos + k + 200]
+    blocks = difflib.SequenceMatcher(None, rest_q, rest_t, autojunk=False).get_matching_blocks()
+    block = next(b for b in blocks if b.size >= 3 or b.size == 0)
+    a = block.a
+    b = block.b if block.size else min(len(rest_t), max(block.a, 1), 60)
+
+    def cut(source: str, at: list[int], start: int, same: int, differs: int, end: int) -> tuple:
+        same_end = at[start + same - 1] + 1
+        differs_end = at[start + same + differs - 1] + 1 if differs else same_end
+        return tuple(re.sub(r"\s+", " ", part) for part in
+                     (source[at[start]:same_end], source[same_end:differs_end], source[differs_end:max(differs_end, end)]))
+
+    text_end = min(len(text), tat[pos] + PARTIAL_SHOWN_CHARS)
+    return {"quote": cut(quote, qat, 0, k, a, len(quote)), "text": cut(text, tat, pos, k, b, text_end)}
 
 
 def _undrawn_html(pages: int) -> str:
@@ -820,23 +1168,98 @@ def _reading_html(reading: dict | None) -> str:
     )
 
 
-def _answer_html(answer: str, evidence: list[dict], excerpts=None, cite: tuple = ("name", [])) -> str:
-    """The answer, then each piece of evidence: where it is written and a close-up, both
-    jumping to that page further down."""
+# How each piece of evidence was checked against the document, said beside it everywhere it is listed.
+STATUS = {
+    "exact": ("ok", "原文と一致"),
+    "partial": ("part", "途中まで一致"),
+    "missing": ("none", "資料に見つかりません"),
+    "figure": ("ok", "指定の図"),
+    "near": ("guess", "近くの図（推定）"),
+}
+
+
+def status_of(ev: dict) -> str:
+    if ev["hit"] is None:
+        return "missing"
+    if ev.get("kind") == "figure":
+        return "near" if ev.get("estimated") else "figure"
+    return "partial" if ev.get("match") == "partial" else "exact"
+
+
+def status_badge(ev: dict) -> str:
+    cls, label = STATUS[status_of(ev)]
+    return f'<span class="status {cls}">{label}</span>'
+
+
+def number_html(ev: dict, cls: str = "ev-no") -> str:
+    """The piece's number: a link to where it is framed on its page, when it is shown."""
+    no, tip = ev.get("no") or 0, esc(ev["quote"])
+    cls = f"{cls} st-{STATUS[status_of(ev)][0]}"
+    if ev.get("target"):
+        return f'<a class="{cls}" href="#{ev["target"]}" title="{tip}" data-ev="{no}">{no}</a>'
+    return f'<span class="{cls}" title="{tip}" data-ev="{no}">{no}</span>'
+
+
+def diffed_html(parts: tuple) -> str:
+    """(same, differs, rest) with the shared start and the first part that differs marked."""
+    same, differs, rest = (esc(p) for p in parts)
+    return (f'<mark class="same">{same}</mark>' + (f'<mark class="diff">{differs}</mark>' if differs else '<mark class="diff gap"></mark>')
+            + rest)
+
+
+def partial_html(ev: dict) -> str:
+    """A quote that starts as the document does and goes on otherwise: both texts, with where
+    they part marked in each."""
+    parts = ev.get("parts")
+    quote = diffed_html(parts["quote"]) if parts else esc(ev["quote"])
+    text = diffed_html(parts["text"]) if parts else esc(ev.get("actual", ""))
+    actual = (f'<p class="compare">資料の文</p><a class="quote" href="#{ev["target"]}"><blockquote>{text}</blockquote></a>'
+              if (parts or ev.get("actual")) else "")
+    legend = ('<p class="legend"><mark class="same">一致した部分</mark><mark class="diff">食い違う最初の部分</mark></p>'
+              if parts else "")
+    return ('<p class="missing">書き出しは資料にありますが、続きが資料の文と一致しません。引用が原文と違っている可能性があります。</p>'
+            f'<p class="compare">回答の引用</p><blockquote>{quote}</blockquote>{actual}{legend}')
+
+
+def _where_text(hit: dict, ev: dict) -> str:
+    """Where the piece is, as one line: for the pop-up over its number."""
+    where = [Path(hit["path"]).name]
+    if ev["section"]:
+        where.append(ev["section"])
+    if ev["page"]:
+        where.append(_page_text(hit, ev["page"]))
+    if ev["row"]:
+        where.append(f"{ev['row'][0]} {ev['row'][1]}行目")
+    return "、".join(where)
+
+
+def evidence_attrs(ev: dict, where: str) -> str:
+    """What the window's pop-up and keys read from a piece of evidence."""
+    status = STATUS[status_of(ev)]
+    return (f' id="ev{ev["no"]}" data-ev="{ev["no"]}" data-target="{esc(ev.get("target") or "")}"'
+            f' data-quote="{esc(ev["quote"])}" data-where="{esc(where)}" data-status="{status[1]}"')
+
+
+def _answer_html(answer: str, evidence: list[dict], excerpts=None, cite: tuple = ("name", []), title: str = "") -> str:
+    """The answer, then each piece of evidence: its number, how it matched the document, where
+    it is written and a close-up, each jumping to where it is framed on its page further down."""
     if not (answer or evidence):
         return ""
     flow = any(ev.get("note") for ev in evidence)
-    items = []
-    for step, ev in enumerate(evidence, 1):
+    items, cited = [], []
+    for ev in evidence:
         hit = ev["hit"]
-        lead = _note_html(ev, step) if flow else ""
+        lead = _note_html(ev, ev["no"]) if flow else ""
+        head = f'{number_html(ev)}{status_badge(ev)}'
         if hit is None:
             what = "図" if ev.get("kind") == "figure" else "位置"
             items.append(
-                f'<div class="evidence"><p class="missing">資料の中で{what}を特定できませんでした。'
+                f'<div class="evidence st-none"{evidence_attrs(ev, "")}><p class="source">{head}</p>'
+                f'<div>{lead}<p class="missing">資料の中で{what}を特定できませんでした。'
                 f'{"" if what == "図" else "引用が原文と違っている可能性があります。"}</p>'
-                f'<div>{lead}<blockquote>{esc(ev["quote"])}</blockquote></div></div>'
+                f'<blockquote>{esc(ev["quote"])}</blockquote></div></div>'
             )
+            cited.append(f"「{ev['quote']}」（資料に見つかりません）")
             continue
         at_page = {**hit, "anchor": {**hit["anchor"], "page": ev["page"]}} if ev["page"] else hit
         parts = [_place(hit["path"])]
@@ -846,33 +1269,60 @@ def _answer_html(answer: str, evidence: list[dict], excerpts=None, cite: tuple =
             parts.append(f'<a href="#{ev["target"]}">{esc(_page_text(hit, ev["page"]))}</a>')
         if ev["row"]:
             parts.append(f'<a href="#{ev["target"]}">{esc(ev["row"][0])} {ev["row"][1]}行目</a>')
-        source = f'<p class="source">{"".join(parts)}{_open_link(at_page, excerpts)}</p>'
+        citation = _citation(hit, ev, *cite)
+        cls = STATUS[status_of(ev)][0]
+        attrs = evidence_attrs(ev, _where_text(hit, ev))
         if ev["match"] == "partial":
-            actual = (f'<p class="compare">資料の文</p><a class="quote" href="#{ev["target"]}"><blockquote>{esc(ev["actual"])}</blockquote></a>'
-                      if ev["actual"] else "")
-            items.append(
-                f'<div class="evidence">{source}<div>{lead}<p class="missing">書き出しは資料にありますが、続きが資料の文と一致しません。'
-                '引用が原文と違っている可能性があります。</p>'
-                f'<p class="compare">回答の引用</p><blockquote>{esc(ev["quote"])}</blockquote>{actual}</div></div>'
-            )
+            source = f'<p class="source">{head}{"".join(parts)}{_open_link(at_page, excerpts)}</p>'
+            shown = partial_html(ev)
+            if ev["image"]:
+                shown += _closeup_link(ev, "資料の書き出しの箇所（点線の枠）")
+            items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{shown}</div></div>')
+            actual = f"資料の文: 「{ev['actual']}」" if ev.get("actual") else ""
+            cited.append((f"{citation}（途中まで一致。{actual}）" if actual else f"{citation}（途中まで一致）"))
             continue
         if ev["image"]:
             what = "根拠の図（丸で囲んだもの）" if ev.get("kind") == "figure" else "根拠の箇所"
-            shown = (
-                f'<a class="closeup" href="#{ev["target"]}" title="このページへ移動">'
-                f'<img src="{ev["image"]}" alt="{what}の拡大。クリックするとページ全体へ移動します"></a>'
-            )
+            shown = _closeup_link(ev, what)
+            if ev.get("kind") == "figure":
+                if ev.get("estimated"):
+                    shown += ('<p class="note-line">図の番号ではなく、この見出し（キャプション）にいちばん近い図を選んでいます。'
+                              '違う図のことがあります。</p>')
+            else:
+                shown += f'<blockquote class="under">{esc(ev["quote"])}</blockquote>'
+                if ev.get("count", 0) > 1:
+                    shown += (f'<p class="note-line">この文はこのページに {ev["count"]} か所あります。'
+                              '検索語の行にいちばん近いものを示しています。</p>')
         elif ev["table"]:
             shown = ev["table"]
         else:
             shown = f'<a class="quote" href="#{ev["target"]}"><blockquote>{esc(ev["quote"])}</blockquote></a>'
-        citation = _citation(hit, ev, *cite)
+            if ev["page"] and hit.get("pdf") and ev.get("kind") != "figure":
+                shown += '<p class="note-line">この節に書かれていますが、ページの上の位置は示せませんでした。</p>'
         button = f'<button type="button" class="cite" data-live hidden data-cite="{esc(citation)}">引用をコピー</button>'
-        source = source.replace("</p>", f"{button}</p>", 1)
-        items.append(f'<div class="evidence">{source}<div>{lead}{shown}</div></div>' if flow
-                     else f'<div class="evidence">{source}{shown}</div>')
+        source = f'<p class="source">{head}{"".join(parts)}{_open_link(at_page, excerpts)}{button}</p>'
+        items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{shown}</div></div>')
+        cited.append((citation if ev.get("kind") != "figure" else f"{citation}（{STATUS[status_of(ev)][1]}）"))
     text = answer or evidence[0]["quote"]
-    return answer_section(text, evidence, items, flow and bool(answer))
+    return answer_section(text, evidence, items, flow and bool(answer), is_answer=bool(answer),
+                          markdown=_markdown(title, answer, cited))
+
+
+def _closeup_link(ev: dict, what: str) -> str:
+    width, height = ev.get("size") or (0, 0)
+    size = f' width="{width}" height="{height}"' if width and height else ""
+    return (f'<a class="closeup" href="#{ev["target"]}" title="ページの上のこの位置へ移動">'
+            f'<img src="{ev["image"]}"{size} decoding="async" alt="{what}の拡大。クリックするとページの上のこの位置へ移動します"></a>')
+
+
+def _markdown(title: str, answer: str, cited: list[str]) -> str:
+    """The answer and its evidence as Markdown, numbered as on the page, to paste into a report."""
+    lines = [f"**{title}**", ""] if title else []
+    if answer:
+        lines += [answer, ""]
+    if cited:
+        lines += ["根拠:", ""] + [f"{i}. {c}" for i, c in enumerate(cited, 1)]
+    return "\n".join(lines).strip() + "\n"
 
 
 def _note_html(ev: dict, step: int) -> str:
@@ -881,9 +1331,16 @@ def _note_html(ev: dict, step: int) -> str:
     return f'<p class="step"><span class="no">{step}</span>{note}</p>'
 
 
-def answer_section(text: str, evidence: list[dict], items: list[str], therefore: bool) -> str:
+ANSWER_SIZES = ((40, ""), (100, " mid"))  # characters -> size class; a longer answer is set smaller still
+
+
+def answer_section(text: str, evidence: list[dict], items: list[str], therefore: bool, is_answer: bool = True,
+                   markdown: str = "") -> str:
     """The answer, then its evidence. When the evidence carries notes it reads as a line of
-    reasoning: numbered steps, each saying what that place shows, closing with the conclusion."""
+    reasoning: numbered steps, each saying what that place shows, closing with the conclusion.
+
+    The answer is the reader's own wording and is not checked against the documents (only the
+    quotes are), so it is labelled as such and set quieter than the evidence."""
     if any(ev.get("note") for ev in evidence):
         head = '<h2 class="evidence-head">根拠の流れ</h2>'
     else:
@@ -893,9 +1350,17 @@ def answer_section(text: str, evidence: list[dict], items: list[str], therefore:
     unsure = sum(1 for ev in evidence if ev["hit"] is None or ev.get("match") == "partial")
     warn = (f'<p class="missing unverified" role="note">根拠 {len(evidence)} 件のうち {unsure} 件は、資料の中で確認できていません。</p>'
             if unsure else "")
+    size = next((cls for limit, cls in ANSWER_SIZES if len(text) <= limit), " long")
+    label = ('<p class="answer-label">AI の回答（資料とは照合していません）</p>' if is_answer
+             else '<p class="answer-label">引用</p>')
+    numbers = "".join(number_html(ev, "ev-no ref") for ev in evidence)
+    refs = f'<span class="refs" aria-label="根拠の番号">{numbers}</span>' if numbers else ""
+    copy = (f'<p class="answer-ops" data-live hidden><button type="button" data-copy-md="{esc(markdown)}"'
+            ' title="回答と、番号つきの根拠（出典つき）を Markdown でコピーします">回答と根拠をコピー（Markdown）</button></p>'
+            if markdown else "")
     return (
-        f'<section class="answer" id="answer" aria-label="回答"><p class="answer-text"><span>{esc(text)}</span></p>'
-        f'{warn}{head}{"".join(items)}{end}</section>'
+        f'<section class="answer" id="answer" aria-label="回答">{label}<p class="answer-text{size}"><span>{esc(text)}</span>{refs}</p>'
+        f'{warn}{copy}{head}{"".join(items)}{end}</section>'
     )
 
 
@@ -908,7 +1373,7 @@ def rail_label(ev: dict) -> str:
 RAIL_QUOTE_CHARS = 36
 
 
-def _rail_html(has_answer: bool, evidence: list[dict], hits: list[dict], targets: dict[int, str]) -> str:
+def _rail_html(has_answer: bool, evidence: list[dict], hits: list[dict], targets: dict[int, str], files: int | None = None) -> str:
     """A list that stays in view while scrolling: each piece of evidence and each candidate
     jumps to its page, so the reader can go back and forth without returning to the top.
     Wide screens get it as a column on the left, narrow ones as a bar across the top."""
@@ -919,11 +1384,14 @@ def _rail_html(has_answer: bool, evidence: list[dict], hits: list[dict], targets
         items = []
         for ev in evidence:
             quote = rail_label(ev)
+            no = f'<span class="no">{ev.get("no") or ""}</span>'
+            cls = STATUS[status_of(ev)][0]
             if ev["hit"] is None:
-                items.append(f'<li><span class="item unplaced"><span class="pg">位置不明</span><span class="q">{esc(quote)}</span></span></li>')
+                items.append(f'<li><span class="item unplaced st-{cls}" data-ev="{ev.get("no") or 0}"><span class="pg">{no}見つかりません</span>'
+                             f'<span class="q">{esc(quote)}</span></span></li>')
                 continue
             if ev.get("match") == "partial":
-                where = "原文と不一致"
+                where = "途中まで一致"
             elif ev["page"]:
                 where = _page_text(ev["hit"], ev["page"])
             elif ev["row"]:
@@ -931,7 +1399,8 @@ def _rail_html(has_answer: bool, evidence: list[dict], hits: list[dict], targets
             else:
                 where = Path(ev["hit"]["path"]).name
             items.append(
-                f'<li><a class="item" href="#{ev["target"]}" title="{esc(ev["hit"]["path"])}"><span class="pg">{esc(where)}</span>'
+                f'<li><a class="item st-{cls}" href="#{ev["target"]}" title="{esc(ev["hit"]["path"])}" data-ev="{ev.get("no") or 0}">'
+                f'<span class="pg">{no}{esc(where)}</span>'
                 f'<span class="q">{esc(quote)}</span>{_place(ev["hit"]["path"])}'
                 f'<span class="sec">{esc(ev["section"])}</span></a></li>'
             )
@@ -942,7 +1411,7 @@ def _rail_html(has_answer: bool, evidence: list[dict], hits: list[dict], targets
             f'{_place(h["path"], "q")}<span class="sec">{esc((h["crumb"] or h["title"]).split(" > ")[-1])}</span></a></li>'
             for h in hits
         )
-        parts.append(f'<h2>資料 {len(hits)} 件</h2><ol class="candidate-list">{items}</ol>')
+        parts.append(f'<h2>{_files_label(files if files is not None else len(hits), len(hits))}</h2><ol class="candidate-list">{items}</ol>')
     return f'<nav class="rail" aria-label="根拠と候補">{"".join(parts)}</nav>'
 
 
@@ -956,13 +1425,24 @@ def _place(path: str, cls: str = "file") -> str:
 def _card(
     index: Index,
     hit: dict,
-    page_images: list[tuple[int, str]],
+    page_images: list[tuple[int, tuple]],
     context: int,
     quotes: list[str],
     sheet: str = "",
-    evidence_pages: set[int] = frozenset(),
+    page_kinds: dict[int, str] | None = None,
     excerpts=None,
+    page_quotes: list[str] | None = None,
+    starts: list[str] = (),
+    spots: dict | None = None,
+    elsewhere: list[tuple[int, str]] = (),
+    reason: str = "",
 ) -> str:
+    """One hit: its file, its pages (``page_images``: (page, (data URI, width, height))) with the
+    evidence framed and numbered on them, and its section's text. ``page_kinds`` says which
+    pages hold evidence ("evidence"), the start of a quote that goes on otherwise ("partial") or
+    a quote whose place on the page could not be found ("plain"); ``elsewhere`` are pages an
+    earlier hit of the same file already shows, as (page, id of that figure)."""
+    page_kinds = page_kinds or {}
     rows = index.chunk_with_neighbors(hit["chunk_id"], context)
     sections = []
     for row in rows:
@@ -992,26 +1472,42 @@ def _card(
     newer += _more_in_section(hit)
     if hit.get("rendered_from") in (".docx", ".docm", ".doc"):
         newer += '<p class="note">ページは Word で PDF にしたときの番号です。印刷設定によってずれることがあります。</p>'
+    if reason:
+        newer += f'<p class="note text-only">{esc(reason)}</p>'
+    if elsewhere:
+        links = "".join(f'<a href="#{target}">{esc(_page_text(hit, p))}</a>' for p, target in elsewhere)
+        newer += f'<p class="note shown-above">同じ資料のページは上に表示しています：{links}</p>'
 
+    extract = "このページの文字" if page_images else "このシートの文字"
     if sheet:
-        content = f'{sheet}<details class="extract"><summary>抽出したテキスト</summary>{"".join(sections)}</details>'
+        content = f'{sheet}<details class="extract"><summary>{extract}</summary>{"".join(sections)}</details>'
     elif page_images:
         # pages in page order, each with its number; the hit page is marked
         page = hit["anchor"]["page"]
         reader = {"data-pdf": hit["pdf"], "data-source": hit["path"], "data-terms": json.dumps(hit["terms"], ensure_ascii=False),
-                  "data-quotes": json.dumps(quotes, ensure_ascii=False)}
+                  "data-quotes": json.dumps(page_quotes if page_quotes is not None else quotes, ensure_ascii=False),
+                  "data-partial": json.dumps(list(starts), ensure_ascii=False)}
         attrs = "".join(f' {k}="{esc(v)}"' for k, v in reader.items())
-        figures = "".join(
-            f'<figure class="{_page_classes(p == page, p in evidence_pages)}" id="{_page_id(hit, p)}"{attrs} data-page="{p}">'
-            f'<figcaption>{esc(_page_text(hit, p))}{_page_tags(p == page, p in evidence_pages)}</figcaption>'
-            f'{_pager(hit, p)}<div class="page-scroll"><div class="page-img"><img src="{src}" alt="{esc(path.name)} p.{p}"></div></div></figure>'
-            for p, src in page_images
-        )
-        content = f'{figures}<details class="extract"><summary>抽出したテキスト</summary>{"".join(sections)}</details>'
+        figures = []
+        for p, (src, width, height) in page_images:
+            kind = page_kinds.get(p, "")
+            size = f' width="{width}" height="{height}"' if width and height else ""
+            here = (spots or {}).get((hit["pdf"], p), ())
+            # pieces framed at the same place (a quote and the start of another) set their numbers side by side
+            marks = "".join(_spot_html(ev, sum(1 for other in here[:k] if _near(other["spot"], ev["spot"])))
+                            for k, ev in enumerate(here))
+            figures.append(
+                f'<figure class="{_page_classes(p == page, kind)}" id="{_page_id(hit, p)}"{attrs} data-page="{p}">'
+                f'<figcaption><span class="cap-text">{esc(_page_text(hit, p))}</span>{_page_tags(p == page, kind)}</figcaption>'
+                f'{_pager(hit, p)}<div class="page-scroll"><div class="page-img"><img src="{src}"{size} loading="lazy" decoding="async"'
+                f' alt="{esc(path.name)} p.{p}">{marks}</div></div></figure>'
+            )
+        content = f'{"".join(figures)}<details class="extract"><summary>{extract}</summary>{"".join(sections)}</details>'
     else:
         content = f'<div class="extract">{"".join(sections)}</div>'
+    classes = "hit cited" if any(k in ("evidence", "partial") for k in page_kinds.values()) else "hit"
     return f"""
-<article class="hit" id="hit{hit['n']}">
+<article class="{classes}" id="hit{hit['n']}">
   <header>
     <h2>{esc(path.name)}</h2>
     <p class="crumb">{esc(hit['crumb'] or hit['title'])}</p>
@@ -1024,6 +1520,22 @@ def _card(
 </article>"""
 
 
+def _near(a: tuple, b: tuple) -> bool:
+    return abs(a[0] - b[0]) < 0.03 and abs(a[1] - b[1]) < 0.02
+
+
+def _spot_html(ev: dict, beside: int = 0) -> str:
+    """Where a piece of evidence is framed on its page: its number at the frame's corner, and the
+    place the evidence's links scroll to (the frame, not the top of the page)."""
+    x0, y0, x1, y1 = ev["spot"]
+    cls = STATUS[status_of(ev)][0]
+    style = f"left:{x0 * 100:.2f}%;top:{y0 * 100:.2f}%;width:{max(x1 - x0, 0.01) * 100:.2f}%;height:{max(y1 - y0, 0.01) * 100:.2f}%"
+    shift = f' style="left:{beside * 26 - 12}px"' if beside else ""
+    return (f'<a class="spot st-{cls}" id="ev{ev["no"]}-spot" href="#ev{ev["no"]}" style="{style}" data-ev="{ev["no"]}"'
+            f' title="{esc(ev["quote"])}" aria-label="根拠 {ev["no"]}"><span class="spot-no"{shift}>{ev["no"]}</span></a>')
+
+
+TEXT_EXTS = {".md", ".txt", ".csv", ".tsv", ".log", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".rst"}
 OPEN_LABELS = {".pdf": "PDF アプリで開く", ".docx": "Word で開く", ".docm": "Word で開く", ".doc": "Word で開く",
                ".xlsx": "Excel で開く", ".xlsm": "Excel で開く", ".xls": "Excel で開く",
                ".pptx": "PowerPoint で開く", ".pptm": "PowerPoint で開く", ".ppt": "PowerPoint で開く"}
@@ -1035,7 +1547,8 @@ def _open_spec(path: str, anchor: dict) -> str:
 
 def _open_button(hit: dict, cls: str) -> str:
     """A button (live pages only) that opens the file in its application at the hit."""
-    label = OPEN_LABELS.get(Path(hit["path"]).suffix.lower(), "エディタで開く")
+    ext = Path(hit["path"]).suffix.lower()
+    label = OPEN_LABELS.get(ext, "エディタで開く" if ext in TEXT_EXTS else "既定のアプリで開く")
     anchor = {k: v for k, v in hit["anchor"].items() if k != "page" or not hit.get("rendered_from")}
     return (f'<p class="{cls}" data-live hidden><button type="button" data-open="{esc(_open_spec(hit["path"], anchor))}">'
             f"{label}</button></p>")
@@ -1117,15 +1630,17 @@ def _citation(hit: dict, ev: dict, mode: str = "name", roots: list[str] = ()) ->
     return f"「{ev['quote']}」（{'、'.join(where)}）"
 
 
-def _page_classes(is_hit: bool, has_evidence: bool) -> str:
-    return " ".join(["page", *(["is-hit"] if is_hit else []), *(["has-evidence"] if has_evidence else [])])
+def _page_classes(is_hit: bool, kind: str) -> str:
+    extra = {"evidence": ["has-evidence"], "partial": ["has-partial"]}.get(kind, [])
+    return " ".join(["page", *(["is-hit"] if is_hit else []), *extra])
 
 
-def _page_tags(is_hit: bool, has_evidence: bool) -> str:
+def _page_tags(is_hit: bool, kind: str) -> str:
     # yellow is the answer and its evidence, blue the search hit; the tags carry both
-    tags = ['<span class="tag ev-tag">根拠</span>'] if has_evidence else []
+    tags = {"evidence": ['<span class="tag ev-tag">根拠</span>'],
+            "partial": ['<span class="tag part-tag">途中まで一致</span>']}.get(kind, [])
     if is_hit:
-        tags.append('<span class="tag hit-tag">ヒットしたページ</span>')
+        tags.append('<span class="tag hit-tag">検索語のあるページ</span>')
     return "".join(tags)
 
 
@@ -1146,24 +1661,54 @@ def section_html(row, terms: list[str], hit_line: str | None, quotes: list[str])
 
 
 def _mark(text: str, terms: list[str], quotes: list[str]) -> tuple[str, bool]:
-    """``text`` escaped, terms in <mark> and quoted answer text in <mark class=ans>."""
-    low = text.lower()
-    if len(low) != len(text):  # a few characters change length when lower-cased
-        return esc(text), False
+    """``text`` escaped, terms in <mark> and quoted answer text in <mark class=ans>.
+
+    Both are matched folded, as quotes are compared with the documents (width, case, look-alike
+    marks, white space), so what the frame on the page shows is marked in the text too. A quote
+    running over several lines is marked in each: the line it starts in from where it starts,
+    the lines inside it whole, and the line it ends in up to where it ends."""
+    folded, at = _fold_map(text)
     level = [0] * len(text)  # 1 = term, 2 = answer
-    for t in (t.lower() for t in terms):
+
+    def paint(i: int, j: int, lv: int) -> None:  # the folded characters i..j-1
+        for x in range(at[i], at[j - 1] + 1):
+            level[x] = max(level[x], lv)
+
+    for t in (_folded(t) for t in terms):
         start = 0
-        while t and (i := low.find(t, start)) >= 0:
-            level[i : i + len(t)] = [max(x, 1) for x in level[i : i + len(t)]]
+        while t and (i := folded.find(t, start)) >= 0:
+            paint(i, i + len(t), 1)
             start = i + 1
-    for q in (q.lower() for q in quotes):
-        if len(low.strip()) >= MIN_QUOTE_LINE and low.strip() in q:
-            level = [2] * len(text)  # one line of a quote that spans several
+    for q in quotes:
+        if is_row(q):  # a table row: its cells, where the line holds every one of them
+            cells = [c for c in (_folded(c) for c in _cells(q)) if c]
+            if cells and all(c in folded for c in cells):
+                for c in cells:
+                    i = folded.find(c)
+                    paint(i, i + len(c), 2)
+            continue
+        q = _folded(q)
+        if not q or not folded:
+            continue
+        if len(folded) >= MIN_QUOTE_LINE and folded in q:
+            paint(0, len(folded), 2)  # one line of a quote that spans several
             continue
         start = 0
-        while q and (i := low.find(q, start)) >= 0:
-            level[i : i + len(q)] = [2] * len(q)
+        while (i := folded.find(q, start)) >= 0:
+            paint(i, i + len(q), 2)
             start = i + len(q)
+        # the quote starts at the end of this line and goes on in the next
+        i = folded.find(q[0])
+        while 0 <= i <= len(folded) - MIN_QUOTE_LINE:
+            if q.startswith(folded[i:]):
+                paint(i, len(folded), 2)
+                break
+            i = folded.find(q[0], i + 1)
+        # the quote began on an earlier line and ends in this one
+        for j in range(len(folded), MIN_QUOTE_LINE - 1, -1):
+            if folded[j - 1] == q[-1] and q.endswith(folded[:j]):
+                paint(0, j, 2)
+                break
     tags = {0: ("", ""), 1: ("<mark>", "</mark>"), 2: ('<mark class="ans">', "</mark>")}
     out, run, current = [], [], 0
     for ch, lv in zip(text, level):
@@ -1229,14 +1774,41 @@ dialog#settings::backdrop { background: rgba(0, 0, 0, .45); }
 
 .answer { margin: 24px 0 0; padding: 22px 26px 26px; background: var(--surface);
   border-left: 6px solid var(--marker); border-radius: 0 6px 6px 0; }
-.answer-text { margin: 0; font-size: 28px; line-height: 1.5; font-weight: 700; }
-.answer-text span { background: linear-gradient(transparent 60%, var(--marker-soft) 60%);
-  -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+/* the answer is the reader's wording, not checked against the documents: set quieter than the
+   evidence, which is what is checked; a long answer is set smaller */
+.answer-label { margin: 0 0 4px; color: var(--muted); font-size: 12px; }
+.answer-text { margin: 0; font-size: 22px; line-height: 1.55; font-weight: 600; }
+.answer-text.mid { font-size: 18px; }
+.answer-text.long { font-size: 16px; font-weight: 500; line-height: 1.75; }
+.answer-text .refs { display: inline-flex; gap: 4px; margin-left: 8px; vertical-align: 2px; }
+.answer-ops { margin: 10px 0 0; }
+/* each piece of evidence: its number, and how it matched the document */
+.ev-no { display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 5px; border-radius: 11px;
+  background: var(--marker); color: #1b2430; font-size: 12px; font-weight: 700; line-height: 1; text-decoration: none; }
+.ev-no.ref { min-width: 20px; height: 20px; font-size: 11px; }
+.st-part .ev-no, .ev-no.st-part { background: var(--surface); color: var(--ink); border: 2px dashed var(--marker); }
+.st-none .ev-no, .ev-no.st-none { background: var(--rule); color: var(--ink); }
+a.ev-no:hover, a.ev-no:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.status { display: inline-block; padding: 0 8px; border-radius: 3px; font-size: 12px; font-weight: 700; line-height: 1.7; }
+.status.ok { background: var(--marker-soft); color: var(--ink); }
+.status.part { border: 1px dashed var(--warn); color: var(--warn); }
+.status.none { background: var(--warn); color: var(--surface); }
+.status.guess { border: 1px dotted var(--muted); color: var(--muted); }
+.evidence .source .ev-no, .evidence .source .status { align-self: flex-start; }
+mark.same { background: var(--marker-soft); }
+mark.diff { background: transparent; color: var(--warn); font-weight: 700; text-decoration: underline wavy var(--warn); text-underline-offset: 3px; }
+mark.diff.gap::after { content: "▲"; font-size: 10px; }
+.legend { margin: 6px 0 0; display: flex; gap: 12px; color: var(--muted); font-size: 12px; }
+.note-line { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
+blockquote.under { margin: 8px 0 0; color: var(--ink); font-size: 14px; }
+.flash { animation: flash 1.2s ease-out; }
+@keyframes flash { 0%, 40% { box-shadow: 0 0 0 4px var(--blue); } 100% { box-shadow: 0 0 0 0 transparent; } }
 .source, .facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin: 10px 0 0;
   color: var(--muted); font-size: 13px; }
 .source .file { color: var(--ink); font-weight: 700; }
 a.whole { color: var(--muted); font-size: 12px; }
-.closeup img { display: block; width: 100%; background: #fff; border-left: 5px solid var(--marker); border-radius: 0 3px 3px 0; }
+.closeup img { display: block; width: 100%; height: auto; background: #fff; border-left: 5px solid var(--marker); border-radius: 0 3px 3px 0; }
+.st-part .closeup img { border-left-style: dashed; }
 blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid var(--marker); color: var(--muted); }
 
 .layout.has-rail { display: grid; grid-template-columns: 250px minmax(0, 1fr); max-width: 1340px; margin: 0 auto; }
@@ -1263,6 +1835,12 @@ blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid v
 .rail .place { font-size: 12px; line-height: 1.5; }
 .rail .q.place { font-size: 13px; }  /* a candidate is named by its file */
 .rail .unplaced .pg { color: var(--warn); }
+.rail .no { display: inline-grid; place-items: center; min-width: 18px; height: 18px; margin-right: 6px; padding: 0 4px;
+  border-radius: 9px; background: var(--marker); color: #1b2430; font-size: 11px; }
+.rail .st-part { border-left-style: dashed; }
+.rail .st-part .pg { color: var(--warn); }
+.rail .st-none .no { background: var(--rule); color: var(--ink); }
+.rail a.item.reading { background: var(--surface); box-shadow: inset 3px 0 0 var(--blue); }
 
 .region { margin: 56px 0 0; font-size: 20px; }
 .hit { margin: 28px 0 0; padding: 18px 0 8px; border-top: 3px solid var(--blue); scroll-margin-top: 16px; }
@@ -1299,6 +1877,7 @@ blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid v
 .sheet tr.hit-row td { background: var(--marker-soft); }
 .sheet tr.hit-row th { border-left: 4px solid var(--marker); color: var(--ink); font-weight: 700; scroll-margin-top: 12px; }
 .sheet tr.gap td { color: var(--muted); text-align: center; padding: 0; }
+.sheet .more { color: var(--muted); font-size: 12px; white-space: nowrap; min-width: 0; }
 .evidence .sheet { margin-top: 12px; }
 .page { margin: 22px 0 0; max-width: 880px; scroll-margin-top: 12px; }
 .page figcaption { margin: 0 0 6px; color: var(--muted); font-size: 13px; }
@@ -1322,7 +1901,18 @@ blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid v
 .tag { margin-left: 8px; padding: 0 8px; border-radius: 3px; font-weight: 400; font-size: 12px; }
 .hit-tag { background: var(--term); }
 .ev-tag { background: var(--marker-soft); }
-.page img { display: block; width: 100%; background: #fff; border: 1px solid var(--rule); border-radius: 3px; }
+.part-tag { border: 1px dashed var(--warn); color: var(--warn); }
+.page img { display: block; width: 100%; height: auto; background: #fff; border: 1px solid var(--rule); border-radius: 3px; }
+.page.has-partial img { border: 3px dashed var(--marker); }
+/* where a piece of evidence is framed on its page: its number at the frame's corner */
+.spot { position: absolute; z-index: 2; display: block; pointer-events: none; scroll-margin-top: calc(var(--pager-h, 52px) + 60px);
+  scroll-margin-bottom: 80px; border-radius: 3px; }
+.spot-no { position: absolute; left: -12px; top: -12px; pointer-events: auto; display: inline-grid; place-items: center;
+  min-width: 22px; height: 22px; padding: 0 5px; border-radius: 11px; background: var(--marker); color: #1b2430;
+  font-size: 12px; font-weight: 700; line-height: 1; box-shadow: 0 1px 3px rgba(0, 0, 0, .35); }
+.spot.st-part .spot-no { background: #fff; border: 2px dashed #b06a00; }
+.spot:target .spot-no, .spot.flash .spot-no { outline: 3px solid var(--blue); }
+.page.moved .spot, .page.moved .tag { display: none; }
 .page.is-hit img { border: 2px solid var(--blue); }
 .page.has-evidence img { border: 3px solid var(--marker); }
 .page:target figcaption { color: var(--blue); }
@@ -1427,8 +2017,53 @@ dialog#toc::backdrop { background: rgba(0, 0, 0, .45); }
 .toc-list button:hover { background: var(--bg); }
 .toc-list .here > button { background: var(--marker-soft); font-weight: 700; }
 .toc-page { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: min(560px, 90vw);
-  padding: 10px 16px; border-radius: 6px; background: var(--ink); color: var(--bg); font-size: 14px; z-index: 10; }
+#toast { position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%); max-width: min(560px, 90vw);
+  padding: 10px 16px; border-radius: 6px; background: var(--ink); color: var(--bg); font-size: 14px; z-index: 30; }
+#toast.sticky { display: flex; gap: 12px; align-items: center; border-left: 5px solid var(--warn); }
+#toast.sticky[hidden] { display: none; }
+#toast button { flex: none; color: var(--bg); background: transparent; border-color: var(--muted); }
+/* the questions, the history and the settings, reachable however far down the page is read */
+.qnav { position: fixed; right: 12px; bottom: 12px; z-index: 25; display: flex; flex-wrap: wrap; gap: 4px; padding: 5px;
+  max-width: calc(100vw - 24px); background: var(--surface); border: 1px solid var(--rule); border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
+.qnav { opacity: .45; transition: opacity .15s; }  /* over the page: faint until reached for */
+.qnav:hover, .qnav:focus-within { opacity: 1; }
+body { padding-bottom: 56px; }  /* the end of the page is not left under the bar */
+.qnav button { padding: 2px 8px; font-size: 12px; }
+.qnav button:disabled { opacity: .4; cursor: default; }
+.ev-pop { position: fixed; z-index: 40; width: min(420px, 92vw); padding: 10px 12px; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--rule); border-radius: 8px; box-shadow: 0 8px 28px rgba(0, 0, 0, .3); font-size: 13px; pointer-events: none; }
+.ev-pop[hidden] { display: none; }
+.ev-pop .pop-head { margin: 0; display: flex; gap: 8px; align-items: center; }
+.ev-pop .pop-no { display: inline-grid; place-items: center; min-width: 20px; height: 20px; border-radius: 10px;
+  background: var(--marker); color: #1b2430; font-weight: 700; font-size: 11px; }
+.ev-pop .pop-status { color: var(--muted); font-weight: 700; }
+.ev-pop blockquote { margin: 6px 0 0; color: var(--ink); }
+.ev-pop .pop-where { margin: 6px 0 0; color: var(--muted); font-size: 12px; word-break: break-all; }
+.ev-pop img { display: block; width: 100%; margin-top: 8px; background: #fff; }
+dialog#keys { padding: 16px 22px; color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; }
+dialog#keys::backdrop { background: rgba(0, 0, 0, .45); }
+dialog#keys h2 { margin: 0 0 8px; font-size: 16px; }
+dialog#keys dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0 0 12px; font-size: 13px; }
+dialog#keys dt { font-weight: 700; white-space: nowrap; }
+dialog#keys dd { margin: 0; }
+@media (prefers-color-scheme: dark) {
+  /* a white page is dimmed a little, so it does not glare in a dark window */
+  .page img, .closeup img, .ev-pop img { filter: brightness(.86) contrast(1.05); }
+}
+@media print {
+  /* the answer, its evidence and the pages that hold it: nothing to press, nothing else */
+  body { background: #fff; color: #000; }
+  .rail, .pager, .trail, .qnav, #toast, .top-bar, [data-live], button, .static-only, .extract, details, .hit .path,
+  .hit .facts a, .page:not(.has-evidence):not(.has-partial), .hit:not(.cited), .region, .ev-pop { display: none !important; }
+  .layout.has-rail { display: block; }
+  .wrap { max-width: none; padding: 0; }
+  .answer { border-left-width: 3px; }
+  .evidence, .page { break-inside: avoid; }
+  .page-img { width: 100% !important; }
+  .page img, .closeup img { filter: none; }
+  a { color: inherit; text-decoration: none; }
+}
 @media (max-width: 1100px) {
   /* the list becomes a bar of page buttons pinned to the top */
   .layout.has-rail { display: block; }
@@ -1440,6 +2075,7 @@ dialog#toc::backdrop { background: rgba(0, 0, 0, .45); }
     border-radius: 4px 4px 0 0; background: var(--surface); }
   .rail .evidence-list .item { border-bottom-color: var(--marker); }
   .rail .candidate-list .pg:empty::before { content: "候補"; }
+  .rail .place .dir { display: none; }  /* a band across the top: the file's name is enough */
   .rail .to-answer { white-space: nowrap; margin-right: 6px; }
   .layout.has-rail .page, .layout.has-rail .hit, .layout.has-rail .answer { scroll-margin-top: 56px; }
   .layout.has-rail .pager { top: var(--rail-h, 46px); }
@@ -1449,7 +2085,8 @@ dialog#toc::backdrop { background: rgba(0, 0, 0, .45); }
   .top h1 { font-size: 21px; }
   .answer { padding: 18px 18px 20px; }
   .evidence { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .answer-text { font-size: 22px; }
+  .answer-text { font-size: 19px; }
+  .answer-text.mid, .answer-text.long { font-size: 16px; }
   .hit { padding: 16px; }
 }
 """
@@ -1496,12 +2133,24 @@ APP_JS = r"""(() => {
   const all = (sel, root = document) => Array.from(root.querySelectorAll(sel));
   const toastBox = document.getElementById("toast");
   let toastTimer = 0;
-  const toast = (message) => {
+  const hideToast = () => { if (toastBox) toastBox.hidden = true; };
+  // a message fades after a few seconds; an error stays until it is closed, so it is not missed
+  const toast = (message, sticky = false) => {
     if (!toastBox) return;
-    toastBox.textContent = message;
+    const text = document.createElement("span");
+    text.textContent = message;
+    toastBox.replaceChildren(text);
+    toastBox.classList.toggle("sticky", sticky);
+    if (sticky) {
+      const close = document.createElement("button");
+      close.type = "button";
+      close.textContent = "閉じる";
+      close.addEventListener("click", hideToast);
+      toastBox.append(close);
+    }
     toastBox.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toastBox.hidden = true; }, 3000);
+    if (!sticky) toastTimer = setTimeout(hideToast, 3000);
   };
   const bridge = async () => {
     for (let i = 0; i < 100; i++) {
@@ -1511,7 +2160,7 @@ APP_JS = r"""(() => {
     throw new Error("bridge unavailable");
   };
   // what: the whole sentence, e.g. "ファイルを開けませんでした"
-  const failed = (what) => (e) => toast(`${what}: ${(e && e.message) || e}`);
+  const failed = (what) => (e) => toast(`${what}: ${(e && e.message) || e}`, true);
   const PAGE_TIMEOUT = 20000;
   const withTimeout = (promise, ms) => Promise.race([
     promise,
@@ -1564,6 +2213,13 @@ APP_JS = r"""(() => {
       try { await (await bridge()).copy(cite.dataset.cite); toast("引用をコピーしました"); } catch (e) { failed("引用をコピーできませんでした")(e); }
       return;
     }
+    const md = event.target.closest("[data-copy-md]");
+    if (md) {
+      event.preventDefault();
+      try { await (await bridge()).copy(md.dataset.copyMd); toast("回答と根拠を Markdown でコピーしました"); } catch (e) { failed("コピーできませんでした")(e); }
+      return;
+    }
+    if (event.target.closest("[data-print]")) { event.preventDefault(); window.print(); return; }
     const pin = event.target.closest("[data-pin]");
     if (pin) {
       event.preventDefault();
@@ -1573,12 +2229,10 @@ APP_JS = r"""(() => {
     }
   });
 
-  const pinButton = document.querySelector("[data-pin]");
-  const showPin = (on) => {
-    if (!pinButton) return;
-    pinButton.setAttribute("aria-pressed", String(on));
-    pinButton.textContent = on ? "手前に固定中" : "常に手前に表示";
-  };
+  const showPin = (on) => all("[data-pin]").forEach((b) => {
+    b.setAttribute("aria-pressed", String(on));
+    b.textContent = b.classList.contains("short") ? (on ? "手前に固定中" : "常に手前") : (on ? "手前に固定中" : "常に手前に表示");
+  });
   bridge().then((api) => api.pinned()).then(showPin, () => {});
 
   const readers = [];
@@ -1593,7 +2247,12 @@ APP_JS = r"""(() => {
     const pdf = figure.dataset.pdf;
     const terms = JSON.parse(figure.dataset.terms || "[]");
     const quotes = JSON.parse(figure.dataset.quotes || "[]");
+    const partial = JSON.parse(figure.dataset.partial || "[]");
     const home = Number(figure.dataset.page);
+    const capText = figure.querySelector(".cap-text");
+    const caption = capText ? capText.textContent : "";
+    const jumpInput = figure.querySelector("[data-jump] input");
+    let linked = false;  // the page's links and numbers are asked for once it comes near the window
     const trail = [];
     const outline = figure.querySelector(".trail");
     let page = home;
@@ -1611,6 +2270,12 @@ APP_JS = r"""(() => {
         total = data.pages;
         offset = data.offset || 0;
         label.textContent = `${pageText(page)} / ${total}`;
+        if (jumpInput) {
+          // the box takes the number printed on the page; a PDF without printed numbers has one kind only
+          jumpInput.placeholder = offset ? "印刷ページ" : "ページ";
+          jumpInput.setAttribute("aria-label", offset ? "印刷されたページ番号で移動（p を付けると PDF の番号）" : "ページ番号で移動");
+          jumpInput.title = offset ? "印刷されたページの番号。p110 のように p を付けると PDF のページ番号で移動します" : "ページ番号";
+        }
         crumbs = data.trail.map(([title]) => title);
         outline.replaceChildren();
         data.trail.forEach(([title, start], i) => {
@@ -1653,12 +2318,15 @@ APP_JS = r"""(() => {
       label.textContent = `${pageText(target)}${total ? " / " + total : ""}…`;
       frame.classList.add("loading");
       try {
-        const src = await withTimeout((await bridge()).page(pdf, target, terms, quotes, zoomDpi()), PAGE_TIMEOUT);
+        const dpi = wantedDpi(figure, img);
+        const src = await withTimeout((await bridge()).page(pdf, target, terms, quotes, dpi, partial), PAGE_TIMEOUT);
         if (mine !== request) return;
         if (remember) trail.push(previous);
         page = target;
         img.src = src;
-        figure.dataset.dpi = String(zoomDpi());
+        figure.dataset.dpi = String(dpi);
+        // the caption names the page now shown; the evidence tags and frames belong to the first one
+        if (capText) capText.textContent = page === home ? caption : pageText(page);
         img.alt = img.alt.replace(/p\.\d+$/, `p.${page}`);
         back.hidden = trail.length === 0;
         homeButton.hidden = page === home;
@@ -1679,11 +2347,15 @@ APP_JS = r"""(() => {
     }
 
     async function sharpen() {
-      // re-draw the page shown at the resolution the current zoom needs
-      if (Number(figure.dataset.dpi || BASE_DPI) === zoomDpi()) return;
+      // re-draw the page shown at the resolution its size on this screen needs
+      const dpi = wantedDpi(figure, img);
+      if (dpi <= Number(figure.dataset.dpi || BASE_DPI) * 1.1) return;
+      const shown = page;
       try {
-        img.src = await withTimeout((await bridge()).page(pdf, page, terms, quotes, zoomDpi()), PAGE_TIMEOUT);
-        figure.dataset.dpi = String(zoomDpi());
+        const src = await withTimeout((await bridge()).page(pdf, page, terms, quotes, dpi, partial), PAGE_TIMEOUT);
+        if (shown !== page) return;  // turned meanwhile: the new page brought its own
+        img.src = src;
+        figure.dataset.dpi = String(dpi);
       } catch (e) { /* the lower resolution image stays */ }
     }
 
@@ -1691,6 +2363,9 @@ APP_JS = r"""(() => {
       figure,
       pdf,
       sharpen,
+      near: false,
+      link: () => { if (!linked) { linked = true; loadLinks(); } },
+      moved: () => page !== home,
       current: () => page,
       pageText: (p) => pageText(p),
       go: (p) => show(p, true),
@@ -1760,20 +2435,62 @@ APP_JS = r"""(() => {
     figure.querySelector("[data-jump]").addEventListener("submit", (event) => {
       event.preventDefault();
       const input = event.target.querySelector("input");
-      const number = parseInt(input.value.replace(/[^0-9]/g, ""), 10);
+      const raw = input.value.trim();
+      const asPdf = /^p\.?\s*\d+$/i.test(raw) || !offset;  // "p110": the PDF's own number
+      const number = parseInt(raw.replace(/[^0-9]/g, ""), 10);
       if (!number) return;
+      // the number printed on the page, as the manual cites it, unless the PDF's own was asked for
+      const target = asPdf ? number : number + offset;
+      if (target < 1 || (total && target > total)) {
+        toast(`${asPdf ? "p." + number : "印刷 " + number} はこの PDF にありません（全 ${total} ページ${offset ? `、印刷 1〜${total - offset}` : ""}）`, true);
+        return;
+      }
       input.value = "";
       input.blur();
-      show(number + offset, true);  // the number printed on the page, as the manual cites it
+      show(target, true);
     });
-    loadLinks();
   });
+
+  // a page is linked and sharpened only once it comes near the window: twenty pages asking at
+  // once queue behind one another in the window and stall the page being read
+  const queue = new Set();
+  let pumping = false;
+  const pump = async () => {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (queue.size) {
+        const reader = Array.from(queue).find((r) => r.near) || null;
+        if (!reader) break;  // the rest went out of sight: done when they come back
+        queue.delete(reader);
+        await reader.sharpen();
+      }
+    } finally { pumping = false; }
+  };
+  const sharpenSoon = (reader) => { queue.add(reader); pump(); };
+  const nearby = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const reader = readers.find((r) => r.figure === entry.target);
+      if (!reader) continue;
+      reader.near = entry.isIntersecting;
+      if (reader.near) { reader.link(); sharpenSoon(reader); } else queue.delete(reader);
+    }
+  }, { rootMargin: "100% 0px" });
+  readers.forEach((r) => nearby.observe(r.figure));
 
   // page size: "width" fills the column times a scale, "fit" shows the whole page in the window
   const BASE_DPI = 140;
   const STEPS = [0.6, 0.75, 0.9, 1, 1.25, 1.5, 1.75, 2, 2.5];
   const zoom = { mode: "width", scale: 1 };
-  const zoomDpi = () => (zoom.mode === "width" && zoom.scale > 1.1 ? Math.min(300, Math.round(BASE_DPI * zoom.scale)) : BASE_DPI);
+  // the resolution a page needs at its size on this screen: its width in device pixels over its
+  // width in inches (known from the picture shown and the resolution it was drawn at)
+  function wantedDpi(figure, img) {
+    const drawnAt = Number(figure.dataset.dpi || BASE_DPI);
+    if (!img.naturalWidth || !img.clientWidth) return drawnAt;
+    const inches = img.naturalWidth / drawnAt;
+    const want = Math.ceil((img.clientWidth * (window.devicePixelRatio || 1)) / inches / 10) * 10;
+    return Math.max(BASE_DPI, Math.min(300, want));
+  }
   let sharpenTimer = 0;
   function applyZoom(save) {
     document.body.classList.toggle("zoom-fit", zoom.mode === "fit");
@@ -1781,7 +2498,7 @@ APP_JS = r"""(() => {
     all("[data-zoom='fit']").forEach((b) => b.setAttribute("aria-pressed", String(zoom.mode === "fit")));
     all(".zoom-now").forEach((s) => { s.textContent = zoom.mode === "fit" ? "全体" : `${Math.round(zoom.scale * 100)}%`; });
     clearTimeout(sharpenTimer);
-    sharpenTimer = setTimeout(() => readers.forEach((r) => r.sharpen()), 400);
+    sharpenTimer = setTimeout(() => readers.filter((r) => r.near).forEach(sharpenSoon), 400);
     if (save) bridge().then((api) => api.save_zoom(zoom.mode, zoom.scale)).catch(() => {});
   }
   function stepZoom(direction) {
@@ -1875,6 +2592,12 @@ APP_JS = r"""(() => {
     filter.addEventListener("input", () => {
       const q = filter.value.trim().toLowerCase();
       for (const li of list.children) li.hidden = q !== "" && !li.dataset.text.includes(q);
+    });
+    filter.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      const first = Array.from(list.children).find((li) => !li.hidden);
+      if (first) first.querySelector("button").click();
     });
     dialog.append(head, list);
     dialog.showModal();
@@ -2115,8 +2838,7 @@ APP_JS = r"""(() => {
     });
     dialog.showModal();
   }
-  const settingsButton = document.querySelector("[data-settings]");
-  if (settingsButton) settingsButton.addEventListener("click", openSettings);
+  all("[data-settings]").forEach((b) => b.addEventListener("click", openSettings));
 
   // keyboard: arrows turn the page in view (or the last one used), Backspace goes back
   const inView = () => readers.find((r) => {
@@ -2124,7 +2846,17 @@ APP_JS = r"""(() => {
     return box.top < innerHeight * 0.6 && box.bottom > innerHeight * 0.3;
   });
   document.addEventListener("keydown", (event) => {
-    if (event.target.closest("input, textarea, [contenteditable]") || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      goQuestion(event.key === "ArrowLeft" ? "older" : "newer");
+      return;
+    }
+    if (event.target.closest("input, textarea, select, [contenteditable]") || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (document.querySelector("dialog[open]")) return;  // the outline or the settings: their own keys
+    if (event.key === "Escape" && toastBox && !toastBox.hidden) { hideToast(); return; }
+    if (event.key === "?") { event.preventDefault(); showKeys(); return; }
+    if (event.key === "n" || event.key === "p") { event.preventDefault(); stepEvidence(event.key === "n" ? 1 : -1); return; }
+    if (event.key === "c") { event.preventDefault(); copyEvidence(); return; }
     const reader = inView() || active;
     if (!reader) return;
     if (event.key === "ArrowRight") { event.preventDefault(); reader.turn(1); }
@@ -2135,5 +2867,185 @@ APP_JS = r"""(() => {
     else if (event.key === "-") { event.preventDefault(); stepZoom(-1); }
     else if (event.key === "0") { event.preventDefault(); zoom.mode = "width"; zoom.scale = 1; applyZoom(true); }
   });
+
+  // ---- the evidence: numbered alike in the answer, the side list and on the pages
+  const evidence = all(".answer .evidence[data-ev]");
+  const evidenceOf = (no) => evidence.find((ev) => ev.dataset.ev === String(no));
+  let evAt = -1;
+  const flash = (el) => { el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1200); };
+  const goTo = (ev) => {
+    const target = ev.dataset.target && document.getElementById(ev.dataset.target);
+    const place = target || ev;
+    const figure = place.closest && place.closest("figure.page");
+    const reader = figure && readers.find((r) => r.figure === figure);
+    const go = () => { place.scrollIntoView({ block: "center" }); flash(place.classList.contains("spot") ? place : ev); };
+    if (reader && reader.moved()) { reader.home(); setTimeout(go, 400); } else go();
+  };
+  const stepEvidence = (step) => {
+    if (!evidence.length) return;
+    evAt = (evAt + step + evidence.length) % evidence.length;
+    if (evAt < 0) evAt = 0;
+    goTo(evidence[evAt]);
+    toast(`根拠 ${evidence[evAt].dataset.ev} / ${evidence.length}（${evidence[evAt].dataset.status}）`);
+  };
+  const copyEvidence = async () => {
+    const ev = evidence[evAt] || evidence.find((e) => { const b = e.getBoundingClientRect(); return b.bottom > 0 && b.top < innerHeight; }) || evidence[0];
+    if (!ev) return;
+    const cite = ev.querySelector("[data-cite]");
+    const text = cite ? cite.dataset.cite : `「${ev.dataset.quote}」（${ev.dataset.status}）`;
+    try { await (await bridge()).copy(text); toast(`根拠 ${ev.dataset.ev} を出典つきでコピーしました`); } catch (e) { failed("コピーできませんでした")(e); }
+  };
+  // a number, a frame on a page or an item of the side list: what that evidence is, in a pop-up
+  let pop = null;
+  let popFor = null;
+  const hidePop = () => { if (pop) pop.hidden = true; popFor = null; };
+  const showPop = (el) => {
+    const ev = evidenceOf(el.dataset.ev);
+    if (!ev || el === ev || ev.contains(el) && !el.classList.contains("ev-no")) return;
+    if (!pop) {
+      pop = document.createElement("div");
+      pop.className = "ev-pop";
+      pop.setAttribute("role", "tooltip");
+      document.body.appendChild(pop);
+    }
+    pop.replaceChildren();
+    const head = document.createElement("p");
+    head.className = "pop-head";
+    const no = document.createElement("span");
+    no.className = "pop-no";
+    no.textContent = ev.dataset.ev;
+    const status = document.createElement("span");
+    status.className = "pop-status";
+    status.textContent = ev.dataset.status;
+    head.append(no, status);
+    const quote = document.createElement("blockquote");
+    quote.textContent = ev.dataset.quote;
+    pop.append(head, quote);
+    if (ev.dataset.where) {
+      const where = document.createElement("p");
+      where.className = "pop-where";
+      where.textContent = ev.dataset.where;
+      pop.append(where);
+    }
+    const shot = ev.querySelector(".closeup img");
+    if (shot && !el.classList.contains("spot")) {
+      const img = document.createElement("img");
+      img.src = shot.src;
+      img.alt = "";
+      pop.append(img);
+    }
+    pop.hidden = false;
+    popFor = el;
+    const box = el.getBoundingClientRect();
+    const below = box.bottom + 8 + pop.offsetHeight < innerHeight;
+    pop.style.top = `${below ? box.bottom + 8 : Math.max(8, box.top - 8 - pop.offsetHeight)}px`;
+    pop.style.left = `${Math.max(8, Math.min(box.left, innerWidth - pop.offsetWidth - 8))}px`;
+  };
+  const popTarget = (node) => node && node.closest && node.closest(".ev-no, .spot, .rail .item[data-ev]");
+  document.addEventListener("mouseover", (event) => { const el = popTarget(event.target); if (el && el !== popFor) showPop(el); else if (!el && popFor) hidePop(); });
+  document.addEventListener("focusin", (event) => { const el = popTarget(event.target); if (el) showPop(el); else hidePop(); });
+  document.addEventListener("scroll", hidePop, { passive: true, capture: true });
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") hidePop(); });
+
+  // the side list marks the evidence (or candidate) being read
+  const railItems = all(".rail a.item[href^='#']");
+  const watched = new Map();  // element -> rail items it stands for
+  for (const item of railItems) {
+    let el = document.getElementById(item.getAttribute("href").slice(1));
+    if (!el) continue;
+    if (el.classList.contains("spot")) el = el.closest("figure.page") || el;
+    const items = watched.get(el) || [];
+    items.push(item);
+    watched.set(el, items);
+    const ev = item.dataset.ev && evidenceOf(item.dataset.ev);
+    if (ev) watched.set(ev, [...(watched.get(ev) || []), item]);
+  }
+  const seen = new Set();
+  const reading = new IntersectionObserver((entries) => {
+    for (const entry of entries) { if (entry.isIntersecting) seen.add(entry.target); else seen.delete(entry.target); }
+    const now = railItems.find((item) => Array.from(seen).some((el) => (watched.get(el) || []).includes(item)));
+    railItems.forEach((item) => item.classList.toggle("reading", item === now));
+    if (now) now.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, { rootMargin: "-30% 0px -60% 0px" });
+  watched.forEach((_, el) => reading.observe(el));
+
+  // ---- questions: the one asked before and after this one, from the history
+  const name = decodeURIComponent(location.pathname.split("/").pop() || "");
+  const isView = /^[0-9][0-9-]*\.html$/.test(name);
+  let around = { older: null, newer: null };
+  const goQuestion = (which) => {
+    const to = around[which];
+    if (to) location.href = to.file;
+    else toast(which === "older" ? "これより前の質問はありません" : "これより後の質問はありません");
+  };
+  const KEYS = [
+    ["n / p", "次 / 前の根拠へ（ページの枠の位置へ移動）"], ["c", "今の根拠を出典つきでコピー"],
+    ["← / →", "画面の中のページをめくる"], ["Backspace", "参照元のページに戻る"], ["Home", "最初のページに戻る"],
+    ["+ / − / 0", "拡大 / 縮小 / 100%"], ["Alt+← / Alt+→", "前 / 次の質問"], ["Esc", "メッセージや一覧を閉じる"], ["?", "このキーの一覧"],
+  ];
+  const showKeys = () => {
+    let dialog = document.getElementById("keys");
+    if (!dialog) {
+      dialog = document.createElement("dialog");
+      dialog.id = "keys";
+      dialog.setAttribute("aria-label", "キーの一覧");
+      const h = document.createElement("h2");
+      h.textContent = "キーの一覧";
+      const list = document.createElement("dl");
+      for (const [key, what] of KEYS) {
+        const dt = document.createElement("dt");
+        dt.textContent = key;
+        const dd = document.createElement("dd");
+        dd.textContent = what;
+        list.append(dt, dd);
+      }
+      const close = document.createElement("button");
+      close.type = "button";
+      close.textContent = "閉じる";
+      close.addEventListener("click", () => dialog.close());
+      dialog.append(h, list, close);
+      document.body.appendChild(dialog);
+    }
+    dialog.showModal();
+  };
+  if (isView) {
+    // reachable however far down the page is read: the questions, the history and the settings
+    const bar = document.createElement("nav");
+    bar.className = "qnav";
+    bar.setAttribute("aria-label", "質問の移動と操作");
+    const button = (text, title, run, attrs = {}) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      b.title = title;
+      Object.entries(attrs).forEach(([k, v]) => b.setAttribute(k, v));
+      if (run) b.addEventListener("click", run);
+      bar.append(b);
+      return b;
+    };
+    const older = button("‹ 前の質問", "前の質問（Alt+←）", () => goQuestion("older"));
+    const newer = button("次の質問 ›", "次の質問（Alt+→）", () => goQuestion("newer"));
+    button("質問の履歴", "質問の履歴", () => { location.href = "index.html"; });
+    button("印刷 / PDF に保存", "回答と根拠、根拠のページを印刷します", null, { "data-print": "" });
+    button("常に手前", "このウィンドウを常に手前に表示します", null, { "data-pin": "", "aria-pressed": "false", class: "short" });
+    button("設定", "設定", openSettings);
+    button("?", "キーの一覧", showKeys);
+    older.disabled = newer.disabled = true;
+    document.body.appendChild(bar);
+    bridge().then((api) => api.questions(name)).then((found) => {
+      around = found;
+      older.disabled = !found.older;
+      newer.disabled = !found.newer;
+      if (found.older) older.title = `前の質問: ${found.older.title}（Alt+←）`;
+      if (found.newer) newer.title = `次の質問: ${found.newer.title}（Alt+→）`;
+      if (found.scroll && !location.hash) window.scrollTo(0, found.scroll);  // back where it was left
+    }, () => {});
+    bridge().then((api) => api.pinned()).then(showPin, () => {});
+    let scrollTimer = 0;
+    addEventListener("scroll", () => {
+      clearTimeout(scrollTimer);
+      scrollTimer = setTimeout(() => bridge().then((api) => api.remember_scroll(name, window.scrollY)).catch(() => {}), 400);
+    }, { passive: true });
+  }
 })();
 """
