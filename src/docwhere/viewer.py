@@ -1279,7 +1279,8 @@ def _answer_html(answer: str, evidence: list[dict], excerpts=None, cite: tuple =
                 shown += _closeup_link(ev, "資料の書き出しの箇所（点線の枠）")
             items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{shown}</div></div>')
             actual = f"資料の文: 「{ev['actual']}」" if ev.get("actual") else ""
-            cited.append((f"{citation}（途中まで一致。{actual}）" if actual else f"{citation}（途中まで一致）"))
+            cited.append((f"{citation}（途中まで一致。{actual}）" if actual else f"{citation}（途中まで一致）")
+                         + _md_link(hit, ev, title))
             continue
         if ev["image"]:
             what = "根拠の図（丸で囲んだもの）" if ev.get("kind") == "figure" else "根拠の箇所"
@@ -1302,7 +1303,8 @@ def _answer_html(answer: str, evidence: list[dict], excerpts=None, cite: tuple =
         button = f'<button type="button" class="cite" data-live hidden data-cite="{esc(citation)}">引用をコピー</button>'
         source = f'<p class="source">{head}{"".join(parts)}{_open_link(at_page, excerpts)}{button}</p>'
         items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{shown}</div></div>')
-        cited.append((citation if ev.get("kind") != "figure" else f"{citation}（{STATUS[status_of(ev)][1]}）"))
+        cited.append((citation if ev.get("kind") != "figure" else f"{citation}（{STATUS[status_of(ev)][1]}）")
+                     + _md_link(hit, ev, title))
     text = answer or evidence[0]["quote"]
     return answer_section(text, evidence, items, flow and bool(answer), is_answer=bool(answer),
                           markdown=_markdown(title, answer, cited))
@@ -1313,6 +1315,25 @@ def _closeup_link(ev: dict, what: str) -> str:
     size = f' width="{width}" height="{height}"' if width and height else ""
     return (f'<a class="closeup" href="#{ev["target"]}" title="ページの上のこの位置へ移動">'
             f'<img src="{ev["image"]}"{size} decoding="async" alt="{what}の拡大。クリックするとページの上のこの位置へ移動します"></a>')
+
+
+def _md_link(hit: dict, ev: dict, title: str) -> str:
+    """" [開く](docwhere://...)" after a piece of evidence in the Markdown copy, so a pasted report
+    opens this reading view again at the quote; nothing for a page that is not a local file."""
+    path = hit.get("path") or ""
+    if not Path(path).is_absolute() or "://" in path:
+        return ""
+    from docwhere.links import link_for
+
+    anchor = dict(hit.get("anchor") or {})
+    if ev.get("page"):
+        anchor["page"] = ev["page"]
+    if ev.get("row"):
+        anchor = {"sheet": ev["row"][0], "row": ev["row"][1]}
+    quote = ev["quote"] if ev.get("kind") != "figure" else ""
+    url = link_for(path, anchor, quote, title=title or None, heading=hit.get("crumb") or hit.get("title"),
+                   terms=hit.get("terms") or ())
+    return f" [開く]({url})"
 
 
 def _markdown(title: str, answer: str, cited: list[str]) -> str:

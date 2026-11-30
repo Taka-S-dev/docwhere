@@ -1,4 +1,4 @@
-"""Command line: search, show, open, view, snap, viewer, pictures, clean, index, exclude, forget, status, wiki."""
+"""Command line: search, show, open, view, link, snap, viewer, pictures, clean, index, exclude, forget, status, wiki."""
 
 from __future__ import annotations
 
@@ -45,7 +45,8 @@ SECONDS_PER_CONVERSION = 1.5  # a legacy .doc/.xls/.ppt, converted through Offic
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8", errors="replace")  # cp932 consoles would choke on some characters
+        if stream is not None:  # none when started without a console (a link opened from another program)
+            stream.reconfigure(encoding="utf-8", errors="replace")  # cp932 consoles would choke on some characters
     args = _parser().parse_args(argv)
     try:
         return args.func(args)
@@ -135,6 +136,19 @@ def _parser() -> argparse.ArgumentParser:
     _view_options(p)
     p.add_argument("--no-open", action="store_true", help="write the page and print its path only")
     p.set_defaults(func=cmd_view)
+
+    p = sub.add_parser("link", help="print a docwhere:// link to a section and quote, for a citation that opens the "
+                       "reading view there when clicked; or register the link with Windows")
+    p.add_argument("url", nargs="?", help=argparse.SUPPRESS)  # a link to open (how Windows starts docwhere for one)
+    p.add_argument("--id", type=int, help="section id from search --json")
+    p.add_argument("--quote", default="", help="the sentence to frame (kept to its first 160 characters)")
+    p.add_argument("--title", default="", help="the question, the reading view's title")
+    p.add_argument("--term", action="append", default=[], help="term to mark, repeatable")
+    p.add_argument("--markdown", action="store_true", help="print [file location](link) instead of the link alone")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--register", action="store_true", help="make docwhere:// links open docwhere, for this user")
+    g.add_argument("--unregister", action="store_true", help="undo --register")
+    p.set_defaults(func=cmd_link)
 
     p = sub.add_parser("snap", help="save the PDF page of a hit as a PNG with the terms highlighted")
     p.add_argument("n", type=int, nargs="?", help="hit number from the last search")
@@ -673,6 +687,98 @@ def cmd_open(args) -> int:
         raise LookupError("give a hit number N or --id")
     print(f"{Path(hit['path']).name}: {for_command_line(open_at(hit['path'], hit['anchor'], pdf_app(index.path)))}")
     return 0
+
+
+def cmd_link(args) -> int:
+    from docwhere import links
+
+    if args.register or args.unregister:
+        if sys.platform != "win32":
+            raise LookupError("docwhere:// links are registered with Windows only")
+        if args.register:
+            print(f"docwhere:// links now open the reading view, with: {links.register(args.db)}")
+        else:
+            print("docwhere:// links no longer open docwhere" if links.unregister() else "docwhere:// links were not registered")
+        return 0
+    if args.url:
+        return _open_link(args)
+    if args.id is None:
+        raise LookupError("give --id (the section id from search --json), or --register / --unregister")
+    from docwhere.search import location_label, section_hit
+    from docwhere.viewer import quote_anchor, quote_match
+
+    index = Index(args.db)
+    rows = index.chunk_with_neighbors(args.id)
+    if not rows:
+        raise LookupError(f"no section with id {args.id}; search again")
+    row, quote = rows[0], norm(args.quote)
+    state, shared = quote_match(quote, row["body"]) if quote else ("", 0)
+    anchor = quote_anchor(row, quote, shared if state == "partial" else None) if state else None
+    if anchor:
+        anchor = {k: v for k, v in anchor.items() if k != "header"}
+    if quote and state != "exact":
+        print(f"docwhere: the quote is not word for word in section {args.id}; the link still opens the section, "
+              "and the reading view says the quote was not found if it is nowhere in the file", file=sys.stderr)
+    if not anchor:
+        anchor = section_hit(row, args.term, 1).anchor
+    heading = row["crumb"] or row["title"]
+    url = links.link_for(row["path"], anchor, quote, args.title, heading, args.term)
+    if args.markdown:
+        where = location_label(links.place_of(anchor)) or heading.split(" > ")[-1]
+        label = f"{Path(row['path']).name} {where}".strip()
+        label = "".join(f"\\{c}" if c in "[]\\" else c for c in label)
+        print(f"[{label}]({url})")
+    else:
+        print(url)
+    return 0
+
+
+def _open_link(args) -> int:
+    """Open a docwhere:// link: the reading view at its section, with the quote framed.
+
+    Windows starts this without a console when a link is clicked, so nothing printed is seen:
+    a link that cannot be opened is then said in a message box."""
+    import os
+
+    from docwhere import links
+    from docwhere.window import title as window_title
+
+    quiet = sys.stderr is None
+    if quiet:
+        sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115 - kept to the end
+    db = Path(args.db) if args.db else default_db_path()
+    try:
+        link = links.parse_link(args.url)
+        if not db.is_file():
+            raise links.NotIndexed("インデックスがまだないので、リンクを開けません")
+        index = Index(db)
+        hit = links.hit_for(links.find_section(index, link), link)
+        where = hit["location"] or (hit["crumb"] or hit["title"]).split(" > ")[-1]
+        options = argparse.Namespace(
+            pages=0, quote=[link.quote] if link.quote else [], steps=[("quote", link.quote, "")] if link.quote else [],
+            answer="", title=link.title or f"{Path(hit['path']).name} {where}".strip(), browser=False,
+        )
+        print(_write_view(index, list(link.terms) or hit["terms"], [hit], 1, options, open_it=True))
+        return 0
+    except Exception as e:
+        if isinstance(e, (links.BadLink, links.NotIndexed, LookupError)):
+            said = str(e)
+        elif isinstance(e, PermissionError):
+            said = "このファイルは開けません（インデックスにあるファイルだけを開きます）"
+        elif isinstance(e, (OSError, sqlite3.Error, LowDisk, NewerIndex)):
+            said = f"インデックスを読めませんでした: {e}"
+        elif quiet:
+            said = f"思わぬエラーが起きました: {type(e).__name__}: {e}"
+        else:
+            raise
+        if quiet:
+            try:
+                links.message_box(f"リンクを開けませんでした。\n\n{said}", window_title(db))
+            except Exception:
+                pass  # no desktop to show it on
+        else:
+            print(f"docwhere: {said}", file=sys.stderr)
+        return 2
 
 
 def cmd_view(args) -> int:

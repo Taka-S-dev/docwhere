@@ -1149,6 +1149,22 @@ class ManageApi:
                 "items": [{k: i.get(k) for k in ("chunk_id", "path", "crumb", "title", "location", "query")} for i in items]}
 
     @bridge_method
+    def link(self, n: int) -> str:
+        """The search tab's hit ``n`` as a Markdown link that opens the reading view at its line
+        (a docwhere:// link; see links.link_for)."""
+        from docwhere.links import link_for
+
+        hit = self._hit(int(n))
+        if not hit.get("chunk_id"):
+            raise LookupError("ファイル名で見つけたものにはリンクを作れません")
+        anchor = hit.get("anchor") or {}
+        heading = hit.get("crumb") or hit.get("title") or ""
+        url = link_for(hit["path"], anchor, anchor.get("text") or "", heading=heading or None, terms=hit.get("terms") or ())
+        label = f"{Path(hit['path']).name} {hit.get('location') or ''}".strip()
+        label = "".join("\\" + c if c in "[]\\" else c for c in label)
+        return f"[{label}]({url})"
+
+    @bridge_method
     def collected(self) -> dict:
         return self._collected_summary(self._collected())
 
@@ -3938,6 +3954,9 @@ MANAGE_JS = r"""(() => {
           ["フォルダを開く", () => reveal(hit.path)],
           ["パスをコピー", () => copyPath(hit.path), "Ctrl+Alt+C"],
           ["出典をコピー", () => copyCitation(hit), "Ctrl+Shift+C"],
+          hit.chunk_id ? ["出典リンクをコピー（Markdown）", () => api.link(hit.n).then((md) => api.copy(md))
+            .then(() => toast("出典のリンクをコピーしました。Markdown として表示できる所に貼ると、押してこの箇所を開けます"))
+            .catch(failed("リンクを作れませんでした"))] : null,
           hit.chunk_id ? ["リストに入れる", () => toggleCollect(hit), "", "pv-collect"] : null,
           place && place.file ? null : ["このファイルの中だけを探す", () => goTo(hit.path)],
         ]),

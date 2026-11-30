@@ -8,7 +8,9 @@ Installs (or updates) docwhere and copies its skills into an agent's skills fold
 2. Copies each skills\<name>\SKILL.md, with the references\ files it tells the agent to read,
    into <SkillsDir>\<name>\. A SKILL.md that differs from the new one is kept as SKILL.md.bak,
    and a references\ file this folder no longer has is removed.
-3. Checks the result with "docwhere doctor".
+3. Registers docwhere:// source links for this user (HKCU\Software\Classes\docwhere; no
+   administrator), so a citation link pasted into a chat or a note opens the reading view.
+4. Checks the result with "docwhere doctor".
 
 Run it from any folder:
     powershell -ExecutionPolicy Bypass -File <this folder>\install.ps1
@@ -21,19 +23,39 @@ every other %USERPROFILE%\.<agent>\skills folder that already holds a copy of on
 .PARAMETER SkipTool
 Only copy the skills; leave the docwhere command as it is.
 
+.PARAMETER NoLink
+Leave docwhere:// links as they are (not registered, or registered as before).
+
+.PARAMETER RemoveLink
+Only remove the docwhere:// link registration, and do nothing else.
+
 .PARAMETER WhatIf
 Show what would be done without changing anything.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string[]]$SkillsDir,
-    [switch]$SkipTool
+    [switch]$SkipTool,
+    [switch]$NoLink,
+    [switch]$RemoveLink
 )
 
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
 
 function Step([string]$text) { Write-Host "`n== $text" -ForegroundColor Cyan }
+
+$linkKey = "HKCU:\Software\Classes\docwhere"
+if ($RemoveLink) {
+    Step "Removing docwhere:// links"
+    if (-not (Test-Path $linkKey)) {
+        Write-Host "  not registered"
+    } elseif ($PSCmdlet.ShouldProcess($linkKey, "remove")) {
+        Remove-Item $linkKey -Recurse -Force
+        Write-Host "  removed"
+    }
+    return
+}
 
 if (-not $SkillsDir) {
     # Another agent's folder that already holds one of these skills is updated too: a copy left
@@ -113,7 +135,18 @@ foreach ($skill in Get-ChildItem (Join-Path $repo "skills") -Directory) {
 }
 if (-not $copied) { Write-Warning "No skills\<name>\SKILL.md found under $repo." }
 
-# ---- 3. the check --------------------------------------------------------------------------
+# ---- 3. source links -----------------------------------------------------------------------
+if (-not $NoLink) {
+    Step "Registering docwhere:// links for this user"
+    if (-not (Get-Command docwhere -ErrorAction SilentlyContinue)) {
+        Write-Warning "docwhere is not on PATH, so links are not registered. Run this script again once it is."
+    } elseif ($PSCmdlet.ShouldProcess($linkKey, "register docwhere:// links (docwhere link --register)")) {
+        & docwhere link --register
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Links could not be registered (exit code $LASTEXITCODE)." }
+    }
+}
+
+# ---- 4. the check --------------------------------------------------------------------------
 if ($WhatIfPreference) { return }
 if (Get-Command docwhere -ErrorAction SilentlyContinue) {
     Step "Checking (docwhere doctor; Office checks are skipped here, run 'docwhere doctor' for them)"

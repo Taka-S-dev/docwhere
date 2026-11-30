@@ -284,6 +284,11 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
    - Every answer names its source in the chat text itself: the file name and section (page,
      slide or cell when present), even when the viewer shows them, and even in quick mode. The
      viewer is closed later; the chat is what the user scrolls back to.
+   - Only when the user wants a clickable source (for a note or report that opens links):
+     `docwhere link --id 412 --quote "<the sentence>" --markdown` prints
+     `[file p.12](docwhere://open?...)`, which opens the reading view there with the quote
+     framed. Not in every answer: the link is long and many chat panes do not open it. When it
+     says the quote is not word for word in the section, fix the quote.
    - In quick mode keep it to a few lines.
 
 5. **Report what could not be searched.** The JSON's `unreadable` lists every file in the

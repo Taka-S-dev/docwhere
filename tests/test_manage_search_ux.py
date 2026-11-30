@@ -215,3 +215,11 @@ def test_the_wordings_are_the_same_across_the_window():
         assert old not in page, old
     assert "まだ読み込んでいません" in manage.MANAGE_JS
 
+
+def test_a_hit_can_be_copied_as_a_markdown_link_that_opens_it(api):
+    from docwhere.links import parse_link
+
+    out = api.search({"text": "timeout"})
+    md = api.link(out["hits"][0]["n"])
+    label, url = md[1:].split("](", 1)
+    assert label and url.endswith(")") and parse_link(url[:-1]).path == out["hits"][0]["path"]
