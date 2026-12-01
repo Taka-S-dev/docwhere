@@ -1711,12 +1711,13 @@ BODY = """<div class="wrap" id="app">
 </nav>
 <button type="button" class="link" id="settings-open" data-act="settings" hidden title="PDF を開くアプリ、ウィンドウの名前、読み取り画面の開き方">設定</button>
 </div>
+<p class="sr" id="reading-live" aria-live="polite"></p>
 <div id="panel-folders" role="tabpanel" aria-labelledby="tab-folders">
 <header class="head">
   <div class="head-text">
-    <h1>インデックス</h1>
+    <h1>フォルダ</h1>
     <p class="summary" id="summary">読み込んでいます…</p>
-    <p class="aside">検索用に、文書の文字を読み取ってこの PC に保存します。元のファイルは変更しません。</p>
+    <p class="aside">検索用に、文書の文字を読み込んでこの PC のインデックスに保存します。元のファイルは変更しません。</p>
     <p class="checked" id="checked" hidden><span id="checked-text"></span><button type="button" class="link" data-act="recheck">再確認</button></p>
   </div>
   <div class="head-actions" id="head-actions" hidden>
@@ -1726,7 +1727,7 @@ BODY = """<div class="wrap" id="app">
 </header>
 <section class="costs" id="costs" hidden></section>
 <p class="search-note error" id="disk-low" role="status" hidden></p>
-<section class="band" id="band" hidden aria-live="polite"></section>
+<section class="band" id="band" hidden aria-label="読み込みの進み具合"></section>
 <div class="filter" id="filter-box" hidden>
   <input type="search" id="filter" placeholder="フォルダを絞り込む（名前やパスの一部。/ で移動）" autocomplete="off" spellcheck="false"
     aria-label="フォルダを絞り込む" aria-controls="folders">
@@ -1897,7 +1898,7 @@ BODY = """<div class="wrap" id="app">
     </div>
   </fieldset>
   <label>ウィンドウの名前<input type="text" name="title" spellcheck="false" maxlength="80"></label>
-  <p class="hint">読み取り画面と、この窓の名前に使います。</p>
+  <p class="hint">読み取り画面と、このウィンドウの名前に使います。</p>
   <label class="check"><input type="checkbox" name="caption"> 画像をコピーするとき、下に出典（ファイル名・見出し・ページ）を入れる</label>
   <fieldset>
     <legend>出典に入れる場所</legend>
@@ -1915,7 +1916,7 @@ BODY = """<div class="wrap" id="app">
     <label class="choice"><input type="radio" name="viewer" value="browser"> ブラウザ</label>
   </fieldset>
   <p class="error" id="settings-error" role="alert" hidden></p>
-  <div class="buttons"><button type="button" class="btn" id="settings-cancel">キャンセル</button><button type="submit" class="btn primary" id="settings-save">保存</button></div>
+  <div class="buttons"><button type="button" class="btn" id="settings-cancel">やめる</button><button type="submit" class="btn primary" id="settings-save">保存</button></div>
 </form></dialog>"""
 
 STYLE = """
@@ -1926,6 +1927,10 @@ body { margin: 0; background: var(--bg); color: var(--ink);
 .wrap { max-width: 1400px; margin: 0 auto; padding: 24px 24px 80px; }  /* one width for every tab and state: nothing jumps sideways */
 .on-search .wrap { max-width: none; }  /* the list and the pane beside it use a wide window's width */
 button { font: inherit; }
+/* bars, edges and dots in the marker colour: on the light ground the marker itself is too pale
+   to be seen as a mark (about 1.6:1), so they take a darker one there */
+:root { --marker-line: #c77700; }
+@media (prefers-color-scheme: dark) { :root { --marker-line: var(--marker); } }
 .btn { padding: 5px 14px; color: var(--ink); background: var(--surface); border: 1px solid var(--rule);
   border-radius: 6px; cursor: pointer; white-space: nowrap; }
 .btn:hover:not(:disabled) { border-color: var(--muted); }
@@ -1942,10 +1947,10 @@ button { font: inherit; }
 .tabs button { margin-bottom: -1px; padding: 8px 18px; border: 0; border-bottom: 3px solid transparent; background: none;
   color: var(--muted); font-weight: 700; cursor: pointer; }
 .tabs button:hover { color: var(--ink); }
-.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--marker); }
+.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--marker-line); }
 .tabs button { position: relative; }
 .tabs button.unsaved::after { content: ""; position: absolute; top: 9px; right: 6px; width: 7px; height: 7px;
-  border-radius: 50%; background: var(--marker); }  /* beside the label, so the tab keeps its size */
+  border-radius: 50%; background: var(--marker-line); }  /* beside the label, so the tab keeps its size */
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 /* the map: a sheet whose cells are typed into in place */
 .map-wrap { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; overflow-x: auto; }
@@ -1958,7 +1963,7 @@ button { font: inherit; }
 .map input { width: 100%; padding: 5px 6px; font: inherit; color: var(--ink); background: transparent;
   border: 1px solid transparent; border-radius: 4px; }
 .map input:hover { border-color: var(--rule); }
-.map input:focus { outline: none; border-color: var(--blue); background: var(--bg); }
+.map input:focus { border-color: var(--blue); background: var(--bg); }
 .map input::placeholder { color: var(--muted); opacity: .7; }
 .map .path-cell { display: flex; gap: 2px; }
 .map .shown { flex: 1; min-width: 0; padding: 4px 6px; text-align: left; color: var(--ink); background: none;
@@ -1970,7 +1975,7 @@ button { font: inherit; }
 .map .mark { display: block; padding: 0 7px 4px; font-size: 12px; color: var(--muted); }
 .map .mark.warn { color: var(--warn); }
 .map .mark button { margin-left: 8px; padding: 0; border: 0; background: none; color: var(--blue); cursor: pointer; font-size: 12px; }
-.map tr.edited > td:first-child { box-shadow: inset 4px 0 0 var(--marker); }
+.map tr.edited > td:first-child { box-shadow: inset 4px 0 0 var(--marker-line); }
 .map tr.comment input { font-style: italic; color: var(--muted); }
 .map .ops { display: flex; justify-content: flex-end; gap: 2px; }
 .icon { flex: none; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 6px; background: transparent;
@@ -1979,7 +1984,7 @@ button { font: inherit; }
 .icon.danger:hover { color: var(--warn); }
 .map-hint { margin: 10px 2px 0; }
 .unsaved { position: sticky; bottom: 16px; z-index: 5; display: flex; align-items: center; gap: 10px; margin-top: 16px;
-  padding: 10px 12px 10px 18px; background: var(--surface); border-left: 6px solid var(--marker);
+  padding: 10px 12px 10px 18px; background: var(--surface); border-left: 6px solid var(--marker-line);
   border-radius: 0 8px 8px 0; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
 .unsaved span { flex: 1; font-weight: 700; }
 /* search: one field, the scope beside it, the switches under it */
@@ -2182,7 +2187,7 @@ button.glyph:hover { color: var(--ink); border-color: var(--muted); }
   background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; box-shadow: 0 6px 18px rgba(0, 0, 0, .18); }
 .menu button { display: flex; justify-content: space-between; gap: 16px; width: 100%; padding: 5px 10px; font: inherit; font-size: 13px;
   color: var(--ink); text-align: left; background: none; border: 0; border-radius: 6px; cursor: pointer; white-space: nowrap; }
-.menu button:hover, .menu button:focus { background: var(--blue); color: var(--surface); outline: none; }
+.menu button:hover, .menu button:focus { background: var(--blue); color: var(--surface); }
 .menu kbd { font: inherit; font-size: 12px; opacity: .7; }
 /* the terms in the pane, stepped through with F3: where the one shown is, and of how many */
 .pv-find { display: inline-flex; align-items: center; gap: 2px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
@@ -2293,12 +2298,12 @@ mark.cur { outline: 2px solid var(--blue); outline-offset: 1px; background: var(
 
 /* the one thing on the page that moves: the reading in progress */
 .band { position: sticky; top: 8px; z-index: 5; margin: 0 0 18px; padding: 16px 20px 18px; background: var(--surface);
-  border-left: 6px solid var(--marker); border-radius: 0 8px 8px 0; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
+  border-left: 6px solid var(--marker-line); border-radius: 0 8px 8px 0; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
 .band-top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .band-title { margin: 0; font-size: 17px; font-weight: 700; }
 .band-count { font-variant-numeric: tabular-nums; color: var(--muted); }
 .bar { height: 8px; margin: 10px 0 8px; background: var(--bg); border-radius: 4px; overflow: hidden; }
-.bar > span { display: block; height: 100%; width: 0; background: var(--marker); border-radius: 4px;
+.bar > span { display: block; height: 100%; width: 0; background: var(--marker-line); border-radius: 4px;
   transition: width .6s ease; }
 .bar.scanning > span { width: 30%; animation: sweep 1.4s ease-in-out infinite; }
 @keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
@@ -2319,7 +2324,7 @@ mark { color: inherit; background: var(--marker-soft); border-radius: 2px; }
 .filtering .facts .where { white-space: normal; word-break: break-all; }
 .row-bar { grid-column: 2 / -1; height: 4px; margin: 6px 0 0; background: var(--bg); border-radius: 2px;
   overflow: hidden; }
-.row-bar > span { display: block; height: 100%; width: 0; background: var(--marker); transition: width .6s ease; }
+.row-bar > span { display: block; height: 100%; width: 0; background: var(--marker-line); transition: width .6s ease; }
 .row-bar.scanning > span { width: 30%; animation: sweep 1.4s ease-in-out infinite; }
 /* where reading time goes: one bar of shares, the largest in the accent, the rest quieter */
 .costs { margin: 0 0 18px; }
@@ -2363,7 +2368,7 @@ mark { color: inherit; background: var(--marker-soft); border-radius: 2px; }
 .disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
 .row:hover .disclose::before { border-color: var(--ink); }
 /* a folder with changes carries the same mark as the reading band: the two things to act on */
-.folder.has-changes { box-shadow: inset 4px 0 0 var(--marker); }
+.folder.has-changes { box-shadow: inset 4px 0 0 var(--marker-line); }
 .ident { min-width: 0; }
 .name { font-weight: 700; font-size: 15px; }
 .facts { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 1px; color: var(--muted); font-size: 12px;
@@ -2459,6 +2464,17 @@ dialog#confirm::backdrop, dialog#settings::backdrop { background: rgba(0, 0, 0, 
 @media (max-width: 720px) {
   .row { grid-template-columns: 32px minmax(0, 1fr) auto; }
   .row .actions { grid-column: 2 / -1; justify-self: start; }
+}
+/* Windows high contrast drops backgrounds and shadows: what only they showed gets a line of its own */
+@media (forced-colors: active) {
+  .tabs button.unsaved::after { forced-color-adjust: none; background: CanvasText; }
+  .tabs button[aria-selected="true"] { border-bottom-color: Highlight; }
+  .map tr.edited > td:first-child { box-shadow: none; border-left: 4px solid CanvasText; }
+  .folder.has-changes { box-shadow: none; border-left: 4px solid CanvasText; }
+  .folder.active > .row, .result.active, .place-opt[aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
+  .unsaved, .band { border-left-color: CanvasText; }
+  .bar > span, .row-bar > span, .cost-table .track i { forced-color-adjust: none; background: Highlight; }
+  .disclose::before, .r-disc::before { border-color: CanvasText; }
 }
 """
 
@@ -2607,7 +2623,7 @@ MANAGE_JS = r"""(() => {
       if (window.pywebview && window.pywebview.api && window.pywebview.api.overview) { api = window.pywebview.api; return; }
       await new Promise((r) => setTimeout(r, 50));
     }
-    throw new Error("この画面からは操作できません（窓を開き直してください）");
+    throw new Error("この画面からは操作できません（ウィンドウを開き直してください）");
   })();
   const reason = (e) => String((e && e.message) || e || "").replace(/^[A-Za-z]+Error:\s*/, "");
 
@@ -2951,9 +2967,17 @@ MANAGE_JS = r"""(() => {
     h("div", { class: "band-meta" }, bandParts.pace, h("button", { type: "button", class: "btn", text: "中止", onclick: () => stop() })),
     bandParts.files);
   const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  // the band changes every second, so it is not read aloud: only a start is said, here (the end is
+  // said by the toast that tells it)
+  let saidReading = "";
   const renderBand = () => {
     const reader = readerOf();
     band.hidden = !reader;
+    const now = reader ? keyOf(reader.current || "") : "";
+    if (now !== saidReading) {
+      if (reader && reader.current) setText($("#reading-live"), `「${base(reader.current)}」の読み込みを始めました`);
+      saidReading = now;
+    }
     if (!reader) return;
     const name = reader.current ? base(reader.current) : "フォルダ";
     const scanning = !reader.total;
@@ -3070,11 +3094,12 @@ MANAGE_JS = r"""(() => {
     }
   };
 
+  let rowSeq = 0;  // ids only ever go up: one taken from the count of rows came back after a folder was removed
   const rowFor = (root) => {
     const key = keyOf(root.path);
     let parts = rows.get(key);
     if (!parts) {
-      const id = `d${rows.size}`;
+      const id = `d${++rowSeq}`;
       parts = {};
       parts.disclose = h("button", { type: "button", class: "disclose", "aria-expanded": "false", "aria-controls": id });
       parts.name = h("span", { class: "name" });
@@ -3113,6 +3138,7 @@ MANAGE_JS = r"""(() => {
     const nameAt = root.path.replace(/[\\/]+$/, "").length - name.length;
     if (match && match.at.length) put(parts.name, marked(name, match.at, nameAt));
     else parts.name.textContent = name;
+    if (parts.disclose.getAttribute("aria-label") !== `「${name}」の詳細`) parts.disclose.setAttribute("aria-label", `「${name}」の詳細`);
     const kids = kidsOf(root);
     const open = openKids.has(keyOf(root.path));
     parts.kids.textContent = `中のフォルダ ${kids.length}`;
@@ -3161,7 +3187,9 @@ MANAGE_JS = r"""(() => {
       api.unreadable(root.path).then((r) => { loaded.set(keyOf(root.path), r); parts.sig = ""; fillRow(parts.root, parts); })
         .catch(failed("読めないファイルを表示できませんでした"));
     }
-    const sig = JSON.stringify([root.excludes, root.errors, root.partly, Boolean(loaded.get(keyOf(root.path))), costs.get(keyOf(root.path)) || null]);
+    // what the buttons there say too: 今すぐ更新 is off while the folder is being read or cannot be reached
+    const sig = JSON.stringify([root.excludes, root.errors, root.partly, Boolean(loaded.get(keyOf(root.path))), costs.get(keyOf(root.path)) || null,
+      Boolean(status.busy), root.exists]);
     if (sig !== parts.sig) { parts.sig = sig; detailsOf(root, parts); }
   };
 
@@ -3207,7 +3235,7 @@ MANAGE_JS = r"""(() => {
     $("#app").classList.toggle("filtering", Boolean(query));
     const total = data.roots.length;
     $("#filter-box").hidden = total < 2;
-    $("#filter-count").textContent = query ? `${shown.length} / ${total} フォルダ` : "";
+    setText($("#filter-count"), query ? `${shown.length} / ${total} フォルダ` : "");
     $("#no-match").hidden = !(query && !shown.length);
     $("#no-match").textContent = `「${query}」に合うフォルダはありません。Esc で絞り込みを消せます`;
     for (const path of query ? data.pending.filter((p) => fuzzy(query, p)) : data.pending) {
@@ -3245,9 +3273,9 @@ MANAGE_JS = r"""(() => {
     low.hidden = data.disk_low == null;
     if (data.disk_low != null) {
       const gb = (n) => (n / 2 ** 30).toFixed(n < 10 * 2 ** 30 ? 1 : 0);
-      low.textContent = `インデックスを置いているドライブ（${data.disk}）の空きが ${gb(data.disk_low)} GB しかないため、`
+      setText(low, `インデックスを置いているドライブ（${data.disk}）の空きが ${gb(data.disk_low)} GB しかないため、`
         + `読み込みを止めています（${Math.round(data.disk_min / 2 ** 30)} GB を下回ると止めます）。`
-        + "ここまでに読み込んだ分は検索できます。空きを増やしてから更新すると、続きから読み込みます。";
+        + "ここまでに読み込んだ分は検索できます。空きを増やしてから更新すると、続きから読み込みます。");
     }
   };
 
@@ -3278,6 +3306,9 @@ MANAGE_JS = r"""(() => {
     const dirty = mapDirty();
     $("#map-unsaved").hidden = !dirty;
     $("#tab-map").classList.toggle("unsaved", dirty);
+    // the dot beside the tab's name is only seen: said in its name too
+    if (dirty) $("#tab-map").setAttribute("aria-label", "地図（保存していない変更あり）");
+    else $("#tab-map").removeAttribute("aria-label");
     // the window asks before closing over unsaved edits, so it has to know of them
     if (dirty !== toldUnsaved) { toldUnsaved = dirty; api.map_unsaved(dirty).catch(() => {}); }
   };
@@ -3388,7 +3419,7 @@ MANAGE_JS = r"""(() => {
     $("#map-wrap").hidden = !rowsShown.length;
     $("#map-hint").hidden = !map.items.length;
     $("#map-filter-box").hidden = map.items.length < 6;
-    $("#map-filter-count").textContent = query ? `${rowsShown.length} / ${map.items.length} 行` : "";
+    setText($("#map-filter-count"), query ? `${rowsShown.length} / ${map.items.length} 行` : "");
     $("#map-no-match").hidden = !(query && !rowsShown.length);
     $("#map-no-match").textContent = `「${query}」に合う行はありません。Esc で絞り込みを消せます`;
     $("#map-summary").textContent = rows.length
@@ -5049,7 +5080,7 @@ MANAGE_JS = r"""(() => {
     else if (what === "map-save") saveMap();
     else if (what === "map-revert") loadMap(true).then(() => toast("変更を取り消しました"));
     else if (what === "map-excel") {
-      api.open_notes().then(() => toast("Excel で開きました。Excel で開いている間は、ここから保存できません。Excel で保存したら、この窓に戻ると読み込み直します"))
+      api.open_notes().then(() => toast("Excel で開きました。Excel で開いている間は、ここから保存できません。Excel で保存したら、このウィンドウに戻ると読み込み直します"))
         .catch(failed("開けませんでした"));
     }
     else if (what === "update-all") update(data.roots.filter((r) => !r.parent && statusOf(r).changes).map((r) => r.path));
@@ -5104,6 +5135,6 @@ MANAGE_JS = r"""(() => {
 
   $("#tabs").hidden = false;
   $("#settings-open").hidden = false;
-  ready.then(() => { showTab(["#map", "#search"].includes(location.hash) ? location.hash.slice(1) : "folders"); return refresh(); }).catch((e) => { $("#summary").textContent = `この窓を開き直してください（${reason(e)}）`; });
+  ready.then(() => { showTab(["#map", "#search"].includes(location.hash) ? location.hash.slice(1) : "folders"); return refresh(); }).catch((e) => { $("#summary").textContent = `このウィンドウを開き直してください（${reason(e)}）`; });
 })();
 """
