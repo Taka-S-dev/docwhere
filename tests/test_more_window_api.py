@@ -90,6 +90,8 @@ CALLS = {
     "try_pdf": ("", "", "x.pdf", 1),
     "pin": (True,),
     "pinned": (),
+    "has_page": ("20260101-000000.html",),
+    "changed_files": ([["x.pdf", 1.0]],),
 }
 
 

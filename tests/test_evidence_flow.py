@@ -114,3 +114,18 @@ def test_a_quote_finds_its_text_whichever_wave_dash_either_uses():
     page.insert_text((72, 80), "夜間（0時～5時）は再試行しない。", fontname="japan", fontsize=11)  # full-width tilde
     assert _find(page, ["夜間（0時〜5時）は再試行しない。"])  # quoted with the wave dash
     assert not _find(page, ["夜間（0時〜6時）は再試行しない。"])
+
+
+def test_a_page_carries_its_ringed_figures_for_the_window_to_draw_again(spec, tmp_path, capsys, monkeypatch):
+    import html as html_lib
+    import json
+    import re
+
+    html = _view(spec, tmp_path, capsys, monkeypatch, "--figure", "p.2#1")
+    rings = re.findall(r'<figure [^>]*data-circles="([^"]*)"[^>]*data-page="(\d+)"', html)
+    assert [page for _, page in rings] == ["2"]  # only the page the figure is on
+    [[x0, y0, x1, y1]] = json.loads(html_lib.unescape(rings[0][0]))
+    assert (round(x0), round(y0), round(x1), round(y1)) == (110, 125, 410, 275)
+    # and each card the file's time as the page was made, so a later change can be told
+    pdf = spec / "通信仕様.pdf"
+    assert f'data-file="{pdf}" data-mtime="{pdf.stat().st_mtime!r}"' in html

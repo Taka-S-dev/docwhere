@@ -469,6 +469,7 @@ OPEN_PDFS = 4
 MIN_DPI, MAX_DPI = 72, 300
 MIN_ZOOM, MAX_ZOOM = 0.6, 2.5
 SLOW_CALL = 3.0  # seconds; slower bridge calls are logged
+MTIME_SLACK = 1.0  # seconds: a file's time as some network shares report it may move by less than this
 _log = logging.getLogger("docwhere.window")
 
 
@@ -540,17 +541,53 @@ class Api:
         return doc
 
     @bridge_method
-    def page(self, pdf: str, page: int, terms: list, quotes: list, dpi: int = 0, partial: list | None = None) -> str:
+    def page(self, pdf: str, page: int, terms: list, quotes: list, dpi: int = 0, partial: list | None = None,
+             circles: list | None = None) -> str:
         """The page as an image; ``dpi`` follows the zoom (and the screen's scale) so enlarged text
-        stays sharp. ``partial``: starts of quotes that go on otherwise, framed dashed."""
+        stays sharp. ``partial``: starts of quotes that go on otherwise, framed dashed;
+        ``circles``: the figures given as evidence on it, ringed as the page first showed them."""
         from docwhere.viewer import VIEW_DPI, _data_uri, render_page
 
         allowed(self._db, pdf, renditions=True, pdf_only=True)
         dpi = max(MIN_DPI, min(MAX_DPI, int(dpi or VIEW_DPI)))
         with self._pdf_lock:
             doc = self._open_pdf(pdf)
-            data = render_page(pdf, int(page), _texts(terms), dpi, "jpeg", _texts(quotes), source=doc, partial=_texts(partial))
+            data = render_page(pdf, int(page), _texts(terms), dpi, "jpeg", _texts(quotes), source=doc,
+                               partial=_texts(partial), circles=_rects(circles))
         return _data_uri(data)
+
+    @bridge_method
+    def has_page(self, name: str) -> bool:
+        """Whether the page ``name`` of the history is still there: older pages are deleted as
+        new ones are saved, while a page opened before still names them."""
+        name = str(name)
+        return bool(VIEW_NAME.fullmatch(name) or name == "index.html") and (self._db.with_name("views") / name).is_file()
+
+    @bridge_method
+    def changed_files(self, files: list) -> list:
+        """Which of ``files`` ([path, modification time when the page was made] pairs) have
+        changed since: the frames on their pages may no longer sit on the text. Files not in
+        the index, or gone, are not said to have changed."""
+        from docwhere.index import Index, path_key
+
+        pairs = [(str(f[0]), f[1]) for f in files[:100] if isinstance(f, list) and len(f) == 2
+                 and isinstance(f[0], str) and isinstance(f[1], (int, float))] if isinstance(files, list) else []
+        if not pairs:
+            return []
+        index = Index(self._db)
+        try:
+            known = [(path, then) for path, then in pairs
+                     if index.db.execute("SELECT 1 FROM files WHERE key = ?", (path_key(Path(path).resolve()),)).fetchone()]
+        finally:
+            index.close()
+        changed = []
+        for path, then in known:
+            try:
+                if abs(Path(path).stat().st_mtime - float(then)) > MTIME_SLACK:
+                    changed.append(path)
+            except OSError:
+                continue
+        return changed
 
     @bridge_method
     def questions(self, name: str) -> dict:
@@ -571,17 +608,19 @@ class Api:
 
     @bridge_method
     def copy_page(self, pdf: str, page: int, terms: list, quotes: list, region: list | None, source: str,
-                  trail: list, printed: int | None) -> str:
+                  trail: list, printed: int | None, partial: list | None = None, circles: list | None = None) -> str:
         """Put the page (or ``region`` of it: [x0, y0, x1, y1] as fractions of its width and
         height) on the clipboard as a picture, with the terms marked as shown, and its source
         written under it as the copy options say (``copy_options``): ``source`` (the file the page
         is from, a Word file for its PDF export), the headings above the page (``trail``, outer
-        first) and its number, as counted in the PDF and as ``printed`` on it."""
+        first) and its number, as counted in the PDF and as ``printed`` on it. ``partial`` and
+        ``circles`` are framed and ringed as on the screen (see ``page``)."""
         from docwhere.viewer import render_page
 
         allowed(self._db, pdf, renditions=True, pdf_only=True)
         with self._pdf_lock:
-            data = render_page(pdf, int(page), _texts(terms), COPY_DPI, "png", _texts(quotes), source=self._open_pdf(pdf))
+            data = render_page(pdf, int(page), _texts(terms), COPY_DPI, "png", _texts(quotes), source=self._open_pdf(pdf),
+                               partial=_texts(partial), circles=_rects(circles))
         options = copy_options(self._db)
         name = cite_name(str(source or pdf), options["cite_path"], indexed_roots(self._db))
         caption = picture_caption(name, _texts(trail), int(page), printed, options)
@@ -1112,6 +1151,17 @@ def _outline_trail(toc: list, page: int) -> list[list]:
 
 def _texts(values) -> list[str]:
     return [str(v)[:MAX_TEXT] for v in values if isinstance(v, str)][:20] if isinstance(values, list) else []
+
+
+def _rects(values) -> list[tuple]:
+    """Rectangles handed back by the page: four numbers each, at most 20; anything else is dropped."""
+    if not isinstance(values, list):
+        return []
+    rects = []
+    for v in values[:20]:
+        if isinstance(v, list) and len(v) == 4 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
+            rects.append(tuple(float(x) for x in v))
+    return rects
 
 
 # ---- the window process ----------------------------------------------------------------------

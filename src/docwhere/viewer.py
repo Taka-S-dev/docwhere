@@ -394,7 +394,8 @@ def build_html(
             targets[n] = _row_id(hit, hit["anchor"]["sheet"], hit["anchor"]["row"])
         reason = "" if page_images or elsewhere else _text_only_reason(hit, wanted, rendered, failed)
         cards.append(_card(index, hit, page_images, context, quotes, sheet, page_kinds.get(n, {}), excerpts,
-                           page_quotes=page_quotes, starts=starts, spots=spots, elsewhere=elsewhere, reason=reason))
+                           page_quotes=page_quotes, starts=starts, spots=spots, elsewhere=elsewhere, reason=reason,
+                           circles=circles))
     for ev in evidence:
         if ev["hit"] is None:
             continue
@@ -1457,6 +1458,7 @@ def _card(
     spots: dict | None = None,
     elsewhere: list[tuple[int, str]] = (),
     reason: str = "",
+    circles: dict | None = None,
 ) -> str:
     """One hit: its file, its pages (``page_images``: (page, (data URI, width, height))) with the
     evidence framed and numbered on them, and its section's text. ``page_kinds`` says which
@@ -1517,8 +1519,11 @@ def _card(
             # pieces framed at the same place (a quote and the start of another) set their numbers side by side
             marks = "".join(_spot_html(ev, sum(1 for other in here[:k] if _near(other["spot"], ev["spot"])))
                             for k, ev in enumerate(here))
+            # the figures ringed on this page, for the window to ring again when it draws the page anew
+            ringed = (circles or {}).get((hit["pdf"], p))
+            ring_attr = f' data-circles="{esc(json.dumps([list(r) for r in ringed]))}"' if ringed else ""
             figures.append(
-                f'<figure class="{_page_classes(p == page, kind)}" id="{_page_id(hit, p)}"{attrs} data-page="{p}">'
+                f'<figure class="{_page_classes(p == page, kind)}" id="{_page_id(hit, p)}"{attrs}{ring_attr} data-page="{p}">'
                 f'<figcaption><span class="cap-text">{esc(_page_text(hit, p))}</span>{_page_tags(p == page, kind)}</figcaption>'
                 f'{_pager(hit, p)}<div class="page-scroll"><div class="page-img"><img src="{src}"{size} loading="lazy" decoding="async"'
                 f' alt="{esc(path.name)} p.{p}">{marks}</div></div></figure>'
@@ -1528,7 +1533,7 @@ def _card(
         content = f'<div class="extract">{"".join(sections)}</div>'
     classes = "hit cited" if any(k in ("evidence", "partial") for k in page_kinds.values()) else "hit"
     return f"""
-<article class="{classes}" id="hit{hit['n']}">
+<article class="{classes}" id="hit{hit['n']}"{_dated(hit['path'])}>
   <header>
     <h2>{esc(path.name)}</h2>
     <p class="crumb">{esc(hit['crumb'] or hit['title'])}</p>
@@ -1539,6 +1544,16 @@ def _card(
   </header>
   {content}
 </article>"""
+
+
+def _dated(path: str) -> str:
+    """The file and its modification time as the page was made, for the window to say when the
+    file has changed since (see window.Api.changed_files)."""
+    try:
+        mtime = Path(path).stat().st_mtime
+    except OSError:
+        return ""
+    return f' data-file="{esc(path)}" data-mtime="{mtime!r}"'
 
 
 def _near(a: tuple, b: tuple) -> bool:
@@ -2194,13 +2209,25 @@ APP_JS = r"""(() => {
   all("[data-static]").forEach((el) => { el.hidden = true; });  // links for the script-less browser copy
   all(".static-only").forEach((el) => { el.hidden = true; });
 
+  // another page of the history, unless it has been deleted since this one was opened (older
+  // pages go as new ones are saved): the window would show its own error page, not docwhere's
+  const GONE = "この質問の読み取り画面は古くなったため削除されました";
+  const openView = async (file) => {
+    let there = true;
+    try { there = await (await bridge()).has_page(file); } catch (e) { /* the window can still try */ }
+    if (there) location.href = file;
+    else toast(GONE, true);
+    return there;
+  };
+
   // stay inside the viewer: only other docwhere pages and in-page anchors navigate
   document.addEventListener("click", (event) => {
     const a = event.target.closest("a[href]");
     if (!a || a.classList.contains("xref")) return;
     const href = a.getAttribute("href");
-    if (href.startsWith("#") || /^[0-9][0-9-]*\.html$|^index\.html$/.test(href)) return;
+    if (href.startsWith("#")) return;
     event.preventDefault();
+    if (/^[0-9][0-9-]*\.html$|^index\.html$/.test(href)) openView(href);
   }, true);
 
   document.addEventListener("click", async (event) => {
@@ -2271,6 +2298,7 @@ APP_JS = r"""(() => {
     const terms = JSON.parse(figure.dataset.terms || "[]");
     const quotes = JSON.parse(figure.dataset.quotes || "[]");
     const partial = JSON.parse(figure.dataset.partial || "[]");
+    const circles = JSON.parse(figure.dataset.circles || "[]");  // figures ringed on the first page
     const home = Number(figure.dataset.page);
     const capText = figure.querySelector(".cap-text");
     const caption = capText ? capText.textContent : "";
@@ -2342,7 +2370,7 @@ APP_JS = r"""(() => {
       frame.classList.add("loading");
       try {
         const dpi = wantedDpi(figure, img);
-        const src = await withTimeout((await bridge()).page(pdf, target, terms, quotes, dpi, partial), PAGE_TIMEOUT);
+        const src = await withTimeout((await bridge()).page(pdf, target, terms, quotes, dpi, partial, target === home ? circles : []), PAGE_TIMEOUT);
         if (mine !== request) return;
         if (remember) trail.push(previous);
         page = target;
@@ -2375,7 +2403,7 @@ APP_JS = r"""(() => {
       if (dpi <= Number(figure.dataset.dpi || BASE_DPI) * 1.1) return;
       const shown = page;
       try {
-        const src = await withTimeout((await bridge()).page(pdf, page, terms, quotes, dpi, partial), PAGE_TIMEOUT);
+        const src = await withTimeout((await bridge()).page(pdf, page, terms, quotes, dpi, partial, page === home ? circles : []), PAGE_TIMEOUT);
         if (shown !== page) return;  // turned meanwhile: the new page brought its own
         img.src = src;
         figure.dataset.dpi = String(dpi);
@@ -2409,7 +2437,8 @@ APP_JS = r"""(() => {
       toast("画像を作っています…");
       try {
         const printed = offset && page - offset >= 1 ? page - offset : null;
-        await (await bridge()).copy_page(pdf, page, terms, quotes, region, figure.dataset.source || pdf, crumbs, printed);
+        await (await bridge()).copy_page(pdf, page, terms, quotes, region, figure.dataset.source || pdf, crumbs, printed,
+                                         partial, page === home ? circles : []);
         toast("画像をコピーしました。Excel などに貼り付けられます");
       } catch (e) { failed("画像をコピーできませんでした")(e); }
     };
@@ -3014,14 +3043,28 @@ APP_JS = r"""(() => {
   }, { rootMargin: "-30% 0px -60% 0px" });
   watched.forEach((_, el) => reading.observe(el));
 
+  // ---- a file changed after this page was made: its frames may no longer sit on its text
+  const dated = all("article.hit[data-mtime]");
+  if (dated.length) {
+    bridge().then((api) => api.changed_files(dated.map((a) => [a.dataset.file, Number(a.dataset.mtime)]))).then((changed) => {
+      dated.filter((a) => changed.includes(a.dataset.file)).forEach((a) => {
+        const note = document.createElement("p");
+        note.className = "warn changed";
+        note.textContent = "この資料は回答を作ったあとで更新されています。枠の位置がずれている可能性があります";
+        a.querySelector("header h2").after(note);  // first thing read on the card
+      });
+    }, () => {});
+  }
+
   // ---- questions: the one asked before and after this one, from the history
   const name = decodeURIComponent(location.pathname.split("/").pop() || "");
   const isView = /^[0-9][0-9-]*\.html$/.test(name);
   let around = { older: null, newer: null };
-  const goQuestion = (which) => {
+  let loadAround = () => {};
+  const goQuestion = async (which) => {
     const to = around[which];
-    if (to) location.href = to.file;
-    else toast(which === "older" ? "これより前の質問はありません" : "これより後の質問はありません");
+    if (!to) { toast(which === "older" ? "これより前の質問はありません" : "これより後の質問はありません"); return; }
+    if (!(await openView(to.file))) loadAround();  // the buttons then lead to the questions still kept
   };
   const KEYS = [
     ["n / p", "次 / 前の根拠へ（ページの枠の位置へ移動）"], ["c", "今の根拠を出典つきでコピー"],
@@ -3077,14 +3120,15 @@ APP_JS = r"""(() => {
     button("?", "キーの一覧", showKeys);
     older.disabled = newer.disabled = true;
     document.body.appendChild(bar);
-    bridge().then((api) => api.questions(name)).then((found) => {
+    loadAround = (first) => bridge().then((api) => api.questions(name)).then((found) => {
       around = found;
       older.disabled = !found.older;
       newer.disabled = !found.newer;
-      if (found.older) older.title = `前の質問: ${found.older.title}（Alt+←）`;
-      if (found.newer) newer.title = `次の質問: ${found.newer.title}（Alt+→）`;
-      if (found.scroll && !location.hash) window.scrollTo(0, found.scroll);  // back where it was left
+      older.title = found.older ? `前の質問: ${found.older.title}（Alt+←）` : "前の質問（Alt+←）";
+      newer.title = found.newer ? `次の質問: ${found.newer.title}（Alt+→）` : "次の質問（Alt+→）";
+      if (first && found.scroll && !location.hash) window.scrollTo(0, found.scroll);  // back where it was left
     }, () => {});
+    loadAround(true);
     bridge().then((api) => api.pinned()).then(showPin, () => {});
     let scrollTimer = 0;
     addEventListener("scroll", () => {

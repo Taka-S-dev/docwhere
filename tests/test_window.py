@@ -399,3 +399,63 @@ def test_a_minimized_window_is_restored_before_it_is_raised(monkeypatch):
     monkeypatch.setattr(ctypes.windll.user32, "ShowWindowAsync", lambda hwnd, how: shown.append((hwnd, how)))
     window.bring_to_front(False)
     assert shown == [(4242, win32con.SW_RESTORE)]
+
+
+def test_a_page_drawn_again_keeps_its_rings_and_dashed_frames(api, monkeypatch):
+    api, docs, _ = api
+    from docwhere import viewer
+
+    pdf = str(docs / "sub" / "設計書.pdf")
+    drawn = []
+    real = viewer.render_page
+    monkeypatch.setattr(viewer, "render_page", lambda *a, **k: drawn.append(k) or real(*a, **k))
+    monkeypatch.setattr(window, "_put_picture", lambda png, dib: None)
+    api.page(pdf, 2, ["config"], [], 200, ["config com"], [[72, 60, 300, 90]])
+    api.copy_page(pdf, 2, ["config"], [], None, pdf, [], None, ["config com"], [[72, 60, 300, 90]])
+    api.copy_page(pdf, 2, ["config"], [], None, pdf, [], None)  # a page script of before: neither
+    assert [(k["partial"], k["circles"]) for k in drawn] == [
+        (["config com"], [(72.0, 60.0, 300.0, 90.0)]), (["config com"], [(72.0, 60.0, 300.0, 90.0)]), ([], [])]
+
+
+def test_rectangles_from_the_page_are_four_numbers_or_dropped():
+    assert window._rects([[1, 2, 3, 4], [1, 2, 3], ["1", 2, 3, 4], [True, 2, 3, 4], "x", [0.5, 0, 1, 1e3]]) == [
+        (1.0, 2.0, 3.0, 4.0), (0.5, 0.0, 1.0, 1000.0)]
+    assert window._rects("nothing") == [] and len(window._rects([[0, 0, 1, 1]] * 50)) == 20
+
+
+def test_a_file_changed_after_the_page_was_made_is_named(api, tmp_path):
+    import os
+
+    api, docs, _ = api
+    pdf, md = docs / "sub" / "設計書.pdf", docs / "notes.md"
+    then = {p: p.stat().st_mtime for p in (pdf, md)}
+    os.utime(md, (then[md] + 60, then[md] + 60))  # saved again since
+    stranger = tmp_path / "elsewhere.md"
+    stranger.write_text("x", encoding="utf-8")
+    asked = [[str(pdf), then[pdf]], [str(md), then[md]], [str(stranger), 0.0], [str(docs / "gone.md"), 0.0], "bad", [1, 2]]
+    assert api.changed_files(asked) == [str(md)]  # files not in the index are not looked at
+    assert api.changed_files([[str(pdf), then[pdf] + 0.5]]) == []  # a share rounding its times is no change
+    assert api.changed_files("nothing") == [] and api.changed_files([]) == []
+
+
+def test_a_page_of_the_history_deleted_since_is_told_apart(api):
+    api, _, db = api
+    views = db.with_name("views")
+    views.mkdir(exist_ok=True)
+    (views / "20260101-000000.html").write_text("<p>x</p>", encoding="utf-8")
+    (views / "index.html").write_text("<p>x</p>", encoding="utf-8")
+    assert api.has_page("20260101-000000.html") and api.has_page("index.html")
+    assert not api.has_page("20260102-000000.html")
+    assert not api.has_page("../index.db") and not api.has_page("settings.json")  # only the history's pages
+
+
+def test_how_a_new_answer_arrives_is_a_setting_of_its_own(api, monkeypatch):
+    api, _, db = api
+    monkeypatch.setattr(window, "_set_window_title", lambda text: None)
+    assert window.arrival(db) == "show" and api.settings()["arrival"] == "show"  # the keys are not taken unless asked
+    assert api.save_settings({"title": "", "viewer": "window", "arrival": "flash"})["arrival"] == "flash"
+    api.save_settings({"title": "", "viewer": "window", "arrival": "jump"})  # not a choice: kept as it was
+    api.save_settings({"title": "", "viewer": "window"})  # a dialog of an older page has no such choice
+    assert window.arrival(db) == "flash"
+    window.save_settings(db, arrival=["focus"])  # a settings file edited by hand
+    assert window.arrival(db) == "show"
