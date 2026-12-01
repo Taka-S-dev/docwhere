@@ -10,7 +10,9 @@ Installs (or updates) docwhere and copies its skills into an agent's skills fold
    and a references\ file this folder no longer has is removed.
 3. Registers docwhere:// source links for this user (HKCU\Software\Classes\docwhere; no
    administrator), so a citation link pasted into a chat or a note opens the reading view.
-4. Checks the result with "docwhere doctor".
+4. Adds a Start-menu shortcut for this user that opens the search window ("docwhere shortcut").
+5. Checks the result with "docwhere doctor". After an update that changed how files are read,
+   its "index contents" line says how many indexed files the next search reads again.
 
 Run it from any folder:
     powershell -ExecutionPolicy Bypass -File <this folder>\install.ps1
@@ -26,8 +28,14 @@ Only copy the skills; leave the docwhere command as it is.
 .PARAMETER NoLink
 Leave docwhere:// links as they are (not registered, or registered as before).
 
+.PARAMETER NoShortcut
+Do not add the Start-menu shortcut (one added before is left as it is).
+
 .PARAMETER RemoveLink
-Only remove the docwhere:// link registration, and do nothing else.
+Only remove the docwhere:// link registration, and do nothing else (with -RemoveShortcut, both).
+
+.PARAMETER RemoveShortcut
+Only remove docwhere's Start-menu shortcut, and do nothing else (with -RemoveLink, both).
 
 .PARAMETER WhatIf
 Show what would be done without changing anything.
@@ -37,7 +45,9 @@ param(
     [string[]]$SkillsDir,
     [switch]$SkipTool,
     [switch]$NoLink,
-    [switch]$RemoveLink
+    [switch]$NoShortcut,
+    [switch]$RemoveLink,
+    [switch]$RemoveShortcut
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,8 +64,22 @@ if ($RemoveLink) {
         Remove-Item $linkKey -Recurse -Force
         Write-Host "  removed"
     }
-    return
 }
+if ($RemoveShortcut) {
+    Step "Removing the Start-menu shortcut"
+    $programs = [Environment]::GetFolderPath("Programs")
+    if ($PSCmdlet.ShouldProcess($programs, "remove docwhere's shortcuts")) {
+        if (Get-Command docwhere -ErrorAction SilentlyContinue) {
+            & docwhere shortcut --remove
+        } else {
+            # without the command, by the name it is given unless renamed
+            $left = @(Get-ChildItem $programs -Filter "*(docwhere).lnk" -File -ErrorAction SilentlyContinue)
+            foreach ($lnk in $left) { Remove-Item $lnk.FullName -Force; Write-Host "  removed $($lnk.FullName)" }
+            if (-not $left) { Write-Host "  no docwhere shortcut was there" }
+        }
+    }
+}
+if ($RemoveLink -or $RemoveShortcut) { return }
 
 if (-not $SkillsDir) {
     # Another agent's folder that already holds one of these skills is updated too: a copy left
@@ -146,7 +170,19 @@ if (-not $NoLink) {
     }
 }
 
-# ---- 4. the check --------------------------------------------------------------------------
+# ---- 4. the Start-menu shortcut ----------------------------------------------------------
+if (-not $NoShortcut) {
+    Step "Adding the search window to the Start menu"
+    if (-not (Get-Command docwhere -ErrorAction SilentlyContinue)) {
+        Write-Warning "docwhere is not on PATH, so no shortcut was added. Run this script again once it is."
+    } elseif ($PSCmdlet.ShouldProcess([Environment]::GetFolderPath("Programs"), "add a shortcut to the search window (docwhere shortcut)")) {
+        & docwhere shortcut
+        if ($LASTEXITCODE -ne 0) { Write-Warning "The shortcut could not be added (exit code $LASTEXITCODE)." }
+        else { Write-Host "  Type its name in the Start menu (or pin it) to search without an agent." }
+    }
+}
+
+# ---- 5. the check --------------------------------------------------------------------------
 if ($WhatIfPreference) { return }
 if (Get-Command docwhere -ErrorAction SilentlyContinue) {
     Step "Checking (docwhere doctor; Office checks are skipped here, run 'docwhere doctor' for them)"
@@ -154,7 +190,8 @@ if (Get-Command docwhere -ErrorAction SilentlyContinue) {
     foreach ($path in $copied) { $arguments += @("--skill", $path) }
     & docwhere @arguments
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Some checks failed (FAIL lines above)."
+        Write-Warning "Some checks failed (FAIL lines above). Paste the lines above when asking for help."
     }
+    Write-Host "  A '--' line is not a failure: 'background reading' is known when docwhere doctor runs again."
 }
 Write-Host "`nDone. Restart the agent (or open a new chat) so it loads the updated skills."

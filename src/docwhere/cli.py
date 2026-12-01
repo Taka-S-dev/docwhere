@@ -1,4 +1,4 @@
-"""Command line: search, show, open, view, link, snap, viewer, pictures, clean, index, exclude, forget, status, wiki."""
+"""Command line: search, show, open, view, link, snap, viewer, pictures, clean, index, exclude, forget, status, wiki, shortcut."""
 
 from __future__ import annotations
 
@@ -248,6 +248,13 @@ def _parser() -> argparse.ArgumentParser:
                    help="first hand these folders (default: every indexed folder) to the background reading, which "
                         "reads what is new or changed; a folder not indexed yet is added. The window shows the progress")
     p.set_defaults(func=cmd_manage)
+
+    p = sub.add_parser("shortcut", help="add the search window to this user's Start menu (install.ps1 does this),"
+                       " or remove it")
+    p.add_argument("--remove", action="store_true", help="remove docwhere's shortcuts from the folder")
+    p.add_argument("--name", default=None, help="the shortcut's name (default: 資料を探す (docwhere))")
+    p.add_argument("--folder", type=Path, default=None, help="where to put it (default: the Start menu)")
+    p.set_defaults(func=cmd_shortcut)
 
     p = sub.add_parser("manage-window", help=argparse.SUPPRESS)  # the index window process (started by manage)
     p.add_argument("--tab", choices=("folders", "map", "search"), default="folders")
@@ -1200,10 +1207,34 @@ def cmd_manage(args) -> int:
         print(f"updating in the background: {', '.join(str(f) for f in queued)}"
               " (searches meanwhile answer from what is read; docwhere status shows how far it got)")
     if not manage.open_manager(path, "map" if args.map else "search" if args.search else "folders"):
+        if sys.stderr is None:  # started from the Start menu, without a console: nothing printed is seen
+            from docwhere import links
+            from docwhere.window import title
+
+            try:
+                links.message_box("窓を開けませんでした。WebView2 ランタイムが入っていないか、インデックスのフォルダに"
+                                  "ほかの人も書き込めるためです。くわしくは docwhere doctor で確かめられます。", title(path))
+            except Exception:
+                pass  # no desktop to show it on
         print("docwhere: the index window cannot open here (pywebview or WebView2 missing, or the index folder"
-              " can be written by others); use docwhere status to follow the reading", file=sys.stderr)
+              " can be written by others); docwhere doctor tells which, docwhere status follows the reading",
+              file=sys.stderr)
         return 0 if queued else 1
     print("opened the index window")
+    return 0
+
+
+def cmd_shortcut(args) -> int:
+    from docwhere import appid
+
+    if sys.platform != "win32":
+        raise Refused("not_windows", "shortcuts are made on Windows only")
+    if args.remove:
+        gone = appid.remove_shortcuts(args.folder)
+        print("removed: " + ", ".join(str(p) for p in gone) if gone else "no docwhere shortcut was there")
+        return 0
+    path = appid.create_shortcut(args.folder, args.name or appid.SHORTCUT_NAME, args.db)
+    print(f"added: {path} (opens the search window)")
     return 0
 
 
