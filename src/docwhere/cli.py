@@ -70,7 +70,14 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")  # cp932 consoles would choke on some characters
     argv = list(sys.argv[1:] if argv is None else argv)
     _Parser.json_errors = "--json" in argv  # also after "--", where it is refused (see cmd_search)
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args, extra = parser.parse_known_args(argv)
+    # exclude DIR --remove PATTERN: before Python 3.12, argparse gives PATTERNS out empty at DIR
+    # and then refuses the words after the option, so they are taken back here
+    if extra and getattr(args, "command", None) == "exclude" and not any(e.startswith("-") for e in extra):
+        args.patterns = [*args.patterns, *extra]
+    elif extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
     args.argv = argv
     as_json = getattr(args, "json", False) or _Parser.json_errors
     try:
