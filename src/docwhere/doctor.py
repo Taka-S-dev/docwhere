@@ -56,7 +56,7 @@ def register(sub) -> None:
 
 def cmd_doctor(args) -> int:
     index = Index(args.db)
-    checks = [*_index_checks(index), _survival(index)]
+    checks = [*_index_checks(index), _survival(index), _reread_check(index)]
     if not args.no_office:
         checks += _office_checks()
     checks += [_window_check(), *_skill_checks(args.skill), *(_scan_check(index, Path(r)) for r in args.roots)]
@@ -91,6 +91,28 @@ def _index_checks(index: Index) -> list[Check]:
     except sqlite3.Error as e:
         checks.append(Check("search engine", False, f"SQLite {sqlite3.sqlite_version} cannot search Japanese text: {e}"))
     return checks
+
+
+def _reread_check(index: Index) -> Check:
+    """How many indexed files this docwhere reads again, having changed how it reads them since
+    (extractors.EXTRACTOR_VERSION and OUTPUT_VERSION, or the pictures count turned on): said after an update, before the first
+    search spends its time on them."""
+    from docwhere.index import _current
+
+    name = "index contents"
+    total = stale = 0
+    counting = index.counting_pictures()
+    for r in index.db.execute("SELECT key, mtime_ns, size, version, error, pictures FROM files"):
+        total += 1
+        stale += not _current({**dict(r), "retry_at": None}, r["mtime_ns"], r["size"], counting)
+    if not total:
+        return Check(name, True, "nothing indexed yet: the first search of a folder (search --in FOLDER) or"
+                     " docwhere manage --update FOLDER reads it")
+    if not stale:
+        return Check(name, True, f"{total} files, all read the way this version reads them")
+    return Check(name, True, f"{stale} of {total} files were read by an earlier version and are read again by the"
+                 " next search or update of their folders (a search waits up to 20 s, then answers from what is"
+                 " read and leaves the rest to the background)")
 
 
 # ---- the background reader outliving the command ------------------------------------------
