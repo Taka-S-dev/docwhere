@@ -87,8 +87,8 @@ def test_notes_turn_the_evidence_into_steps_ending_in_the_answer(spec, tmp_path,
     assert answer.count('src="data:image/jpeg;base64,') == 2
     rail = html[html.index('<nav class="rail"'):]
     assert "図2 に最大3回とある" in rail  # the side list shows the notes
-    # and which document each piece is, and the folder it is in
-    assert f'<span class="name">通信仕様.pdf</span><span class="dir">{spec}</span>' in rail
+    # and which document the pieces are from, named once, with the folder in its title
+    assert rail.count(f'<p class="group-head" title="{spec}') == 1 and '通信仕様.pdf</p>' in rail
 
 
 def test_a_figure_by_page_and_number_and_one_that_is_not_there(spec, tmp_path, capsys, monkeypatch):

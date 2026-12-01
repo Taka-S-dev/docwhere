@@ -29,6 +29,7 @@ from docwhere.viewer import (
     number_html,
     partial_html,
     quote_match,
+    rail_groups,
     rail_label,
     section_html,
     status_badge,
@@ -203,20 +204,22 @@ def _rail(has_answer: bool, evidence: list[dict], hits: list[dict]) -> str:
         return ""
     parts = ['<a class="to-answer" href="#answer">回答へ戻る</a>'] if has_answer else []
     if evidence:
-        items = []
+        groups: dict[str, list[str]] = {}  # page title -> its pieces, pages in the order first cited
         for ev in evidence:
             quote = rail_label(ev)
             no = f'<span class="no">{ev.get("no") or ""}</span>'
             cls = STATUS[status_of(ev)][0]
             if ev["hit"] is None:
-                items.append(f'<li><span class="item unplaced st-{cls}"><span class="pg">{no}見つかりません</span>'
-                             f'<span class="q">{esc(quote)}</span></span></li>')
+                groups.setdefault("", []).append(
+                    f'<li style="order:{ev.get("no") or 0}"><span class="item unplaced st-{cls}" data-ev="{ev.get("no") or 0}"><span class="pg">{no}見つかりません</span>'
+                    f'<span class="q">{esc(quote)}</span></span></li>')
                 continue
-            where = "途中まで一致" if ev.get("match") == "partial" else ev["hit"]["title"]
-            items.append(f'<li><a class="item st-{cls}" href="#{ev["target"]}" data-ev="{ev.get("no") or 0}">'
-                         f'<span class="pg">{no}{esc(where)}</span>'
-                         f'<span class="q">{esc(quote)}</span><span class="sec">{esc(ev["section"].split(" > ")[-1])}</span></a></li>')
-        parts.append(f'<h2>根拠</h2><ol class="evidence-list">{"".join(items)}</ol>')
+            where = "途中まで一致" if ev.get("match") == "partial" else ""
+            groups.setdefault(ev["hit"]["title"] or ev["hit"]["url"], []).append(
+                f'<li style="order:{ev.get("no") or 0}"><a class="item st-{cls}" href="#{ev["target"]}" data-ev="{ev.get("no") or 0}">'
+                f'<span class="pg">{no}{esc(where)}</span>'
+                f'<span class="q">{esc(quote)}</span><span class="sec">{esc(ev["section"].split(" > ")[-1])}</span></a></li>')
+        parts.append(f'<h2>根拠</h2><ol class="evidence-list">{rail_groups(groups, str)}</ol>')
     if len(hits) > 1:
         items = "".join(
             f'<li><a class="item" href="#hit{h["n"]}"><span class="pg">{esc(h["wiki"])}</span>'

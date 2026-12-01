@@ -1567,14 +1567,15 @@ def _rail_html(has_answer: bool, evidence: list[dict], hits: list[dict], targets
         return ""
     parts = ['<a class="to-answer" href="#answer">回答へ戻る</a>'] if has_answer else []
     if evidence:
-        items = []
+        groups: dict[str, list[str]] = {}  # file -> its pieces, files in the order first cited
         for ev in evidence:
             quote = rail_label(ev)
             no = f'<span class="no">{ev.get("no") or ""}</span>'
             cls = STATUS[status_of(ev)][0]
             if ev["hit"] is None:
-                items.append(f'<li><span class="item unplaced st-{cls}" data-ev="{ev.get("no") or 0}"><span class="pg">{no}見つかりません</span>'
-                             f'<span class="q">{esc(quote)}</span></span></li>')
+                groups.setdefault("", []).append(
+                    f'<li style="order:{ev.get("no") or 0}"><span class="item unplaced st-{cls}" data-ev="{ev.get("no") or 0}">'
+                    f'<span class="pg">{no}見つかりません</span><span class="q">{esc(quote)}</span></span></li>')
                 continue
             if ev.get("match") == "partial":
                 where = "途中まで一致"
@@ -1583,14 +1584,14 @@ def _rail_html(has_answer: bool, evidence: list[dict], hits: list[dict], targets
             elif ev["row"]:
                 where = f"{ev['row'][0]} {ev['row'][1]}行目"
             else:
-                where = Path(ev["hit"]["path"]).name
-            items.append(
-                f'<li><a class="item st-{cls}" href="#{ev["target"]}" title="{esc(ev["hit"]["path"])}" data-ev="{ev.get("no") or 0}">'
+                where = Path(ev["hit"]["path"]).name  # no page or row: the file is the place
+            groups.setdefault(ev["hit"]["path"], []).append(
+                f'<li style="order:{ev.get("no") or 0}"><a class="item st-{cls}" href="#{ev["target"]}" title="{esc(ev["hit"]["path"])}" data-ev="{ev.get("no") or 0}">'
                 f'<span class="pg">{no}{esc(where)}</span>'
-                f'<span class="q">{esc(quote)}</span>{_place(ev["hit"]["path"])}'
+                f'<span class="q">{esc(quote)}</span>'
                 f'<span class="sec">{esc(ev["section"])}</span></a></li>'
             )
-        parts.append(f'<h2>根拠</h2><ol class="evidence-list">{"".join(items)}</ol>')
+        parts.append(f'<h2>根拠</h2><ol class="evidence-list">{rail_groups(groups, lambda path: Path(path).name)}</ol>')
     if len(hits) > 1:
         items = "".join(
             f'<li><a class="item" href="#{targets[h["n"]]}" title="{esc(h["path"])}"><span class="pg">{esc(h["location"] or "")}</span>'
@@ -1601,11 +1602,25 @@ def _rail_html(has_answer: bool, evidence: list[dict], hits: list[dict], targets
     return f'<nav class="rail" aria-label="根拠と候補">{"".join(parts)}</nav>'
 
 
+def rail_groups(groups: dict[str, list[str]], heading) -> str:
+    """The side list's evidence under one heading per document (``heading(key)`` names it, the
+    key itself is its title), so the document is named once and not under every piece; the
+    pieces not found anywhere ("" key) come last, under none."""
+    out = []
+    for key, items in groups.items():
+        if key:
+            out.append(f'<li class="group"><p class="group-head" title="{esc(key)}">{esc(heading(key))}</p>'
+                       f'<ol>{"".join(items)}</ol></li>')
+    if "" in groups:
+        out.append(f'<li class="group"><ol>{"".join(groups[""])}</ol></li>')
+    return "".join(out)
+
+
 def _place(path: str, cls: str = "file") -> str:
     """Which document it is and where it lives: the file name, then its folder."""
     p = Path(path)
     return (f'<span class="{cls} place"><span class="name">{esc(p.name)}</span>'
-            f'<span class="dir">{esc(str(p.parent))}</span></span>')
+            f'<span class="dir" title="{esc(str(p.parent))}">{esc(str(p.parent))}</span></span>')
 
 
 def _card(
@@ -1680,17 +1695,21 @@ def _card(
             kind = page_kinds.get(p, "")
             size = f' width="{width}" height="{height}"' if width and height else ""
             here = (spots or {}).get((hit["pdf"], p), ())
-            # pieces framed at the same place (a quote and the start of another) set their numbers side by side
+            # numbers of pieces framed near each other are set side by side, not on one another
+            # (the window places them again from their size on the screen, see placeBadges)
             marks = "".join(_spot_html(ev, sum(1 for other in here[:k] if _near(other["spot"], ev["spot"])))
                             for k, ev in enumerate(here))
             # the figures ringed on this page, for the window to ring again when it draws the page anew
             ringed = (circles or {}).get((hit["pdf"], p))
             ring_attr = f' data-circles="{esc(json.dumps([list(r) for r in ringed]))}"' if ringed else ""
+            alt = f"{path.name} p.{p}"
+            if here:
+                alt += f"。根拠 {'・'.join(str(ev['no']) for ev in here)} を枠で示しています"
             figures.append(
                 f'<figure class="{_page_classes(p == page, kind)}" id="{_page_id(hit, p)}"{attrs}{ring_attr} data-page="{p}">'
                 f'<figcaption><span class="cap-text">{esc(_page_text(hit, p))}</span>{_page_tags(p == page, kind)}</figcaption>'
                 f'{_pager(hit, p)}<div class="page-scroll"><div class="page-img"><img src="{src}"{size} loading="lazy" decoding="async"'
-                f' alt="{esc(path.name)} p.{p}">{marks}</div></div></figure>'
+                f' alt="{esc(alt)}">{marks}</div></div></figure>'
             )
         content = f'{"".join(figures)}<details class="extract"><summary>{extract}</summary>{"".join(sections)}</details>'
     else:
@@ -1721,18 +1740,24 @@ def _dated(path: str) -> str:
 
 
 def _near(a: tuple, b: tuple) -> bool:
-    return abs(a[0] - b[0]) < 0.03 and abs(a[1] - b[1]) < 0.02
+    return abs(a[0] - b[0]) < 0.06 and abs(a[1] - b[1]) < 0.015
+
+
+SPOT_EDGE = 0.05  # a frame this near the page's left edge has no room for its number outside it
 
 
 def _spot_html(ev: dict, beside: int = 0) -> str:
-    """Where a piece of evidence is framed on its page: its number at the frame's corner, and the
-    place the evidence's links scroll to (the frame, not the top of the page)."""
+    """Where a piece of evidence is framed on its page: its number just outside the frame's left
+    edge (inside it, it would hide the start of the quote), and the place the evidence's links
+    scroll to (the frame, not the top of the page). ``beside``: how many numbers of nearby frames
+    come before this one, so it is set left of them rather than on them."""
     x0, y0, x1, y1 = ev["spot"]
-    cls = STATUS[status_of(ev)][0]
+    cls, said = STATUS[status_of(ev)]
     style = f"left:{x0 * 100:.2f}%;top:{y0 * 100:.2f}%;width:{max(x1 - x0, 0.01) * 100:.2f}%;height:{max(y1 - y0, 0.01) * 100:.2f}%"
-    shift = f' style="left:{beside * 26 - 12}px"' if beside else ""
-    return (f'<a class="spot st-{cls}" id="ev{ev["no"]}-spot" href="#ev{ev["no"]}" style="{style}" data-ev="{ev["no"]}"'
-            f' title="{esc(ev["quote"])}" aria-label="根拠 {ev["no"]}"><span class="spot-no"{shift}>{ev["no"]}</span></a>')
+    shift = f' style="right:calc(100% + {5 + beside * 25}px)"' if beside else ""
+    edge = " edge" if x0 < SPOT_EDGE else ""
+    return (f'<a class="spot st-{cls}{edge}" id="ev{ev["no"]}-spot" href="#ev{ev["no"]}" style="{style}" data-ev="{ev["no"]}"'
+            f' title="{esc(ev["quote"])}" aria-label="根拠 {ev["no"]}（{said}）の説明へ移動"><span class="spot-no"{shift}>{ev["no"]}</span></a>')
 
 
 TEXT_EXTS = {".md", ".txt", ".csv", ".tsv", ".log", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".rst"}
@@ -1932,25 +1957,34 @@ THEME = """
   color-scheme: light dark;  /* native scrollbars and controls follow the theme */
   --bg: #eef1f4; --surface: #ffffff; --ink: #1b2430; --muted: #5b6675; --rule: #d5dbe3;
   --blue: #1f4e8c; --marker: #ffb000; --marker-soft: #ffe39a; --term: #dbe6f5; --warn: #a8431a;
+  --marker-line: #b86e00;  /* the marker as a bar, frame or dot: 3:1 against the page, which #ffb000 is not */
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #12161c; --surface: #1a2028; --ink: #e4e8ee; --muted: #98a3b3; --rule: #2c3542;
     --blue: #8db4ea; --marker: #ffb000; --marker-soft: #5a4512; --term: #23364f; --warn: #f0a07a;
+    --marker-line: #ffb000;
   }
+}
+/* one focus ring for everything that takes the keyboard */
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight; }
 }
 """
 
 STYLE = THEME + """* { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink);
   font: 15px/1.75 "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", sans-serif; }
-.wrap { max-width: 1040px; margin: 0 auto; padding: 28px 24px 96px; }
+.wrap { max-width: 1480px; margin: 0 auto; padding: 28px 24px 96px; }
+/* text is kept to a readable measure however wide the window; page images may use the width */
+.top, .answer, .wrap > .partial, .region, .hit > header, .extract, .empty, .history > * { max-width: 60em; }
 a { color: var(--blue); }
-a:focus-visible, summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; border-radius: 2px; }
+a:focus-visible, summary:focus-visible { border-radius: 2px; }
 
 .top-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; }
 .top .back { font-size: 13px; text-decoration: none; }
-[data-pin][aria-pressed="true"] { border-color: var(--marker); background: var(--marker-soft); }
+[data-pin][aria-pressed="true"] { border-color: var(--marker-line); background: var(--marker-soft); }
 .top-actions { display: flex; gap: 6px; }
 dialog#settings { width: min(600px, 92vw); padding: 0; color: var(--ink); background: var(--surface);
   border: 1px solid var(--rule); border-radius: 8px; }
@@ -1962,7 +1996,6 @@ dialog#settings::backdrop { background: rgba(0, 0, 0, .45); }
 .settings label { display: block; margin: 6px 0; font-size: 14px; }
 .settings input[type=text] { width: 100%; margin-top: 2px; padding: 5px 8px; font: inherit; font-size: 13px;
   color: var(--ink); background: var(--bg); border: 1px solid var(--rule); border-radius: 4px; }
-.settings input[type=text]:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
 .settings .row { display: flex; gap: 6px; }
 .settings .row button { flex: none; white-space: nowrap; }
 .settings .custom[aria-disabled="true"] { opacity: .45; pointer-events: none; }
@@ -1975,7 +2008,7 @@ dialog#settings::backdrop { background: rgba(0, 0, 0, .45); }
 .top .query { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--muted); font-size: 13px; }
 
 .answer { margin: 24px 0 0; padding: 22px 26px 26px; background: var(--surface);
-  border-left: 6px solid var(--marker); border-radius: 0 6px 6px 0; }
+  border-left: 6px solid var(--marker-line); border-radius: 0 6px 6px 0; }
 /* the answer is the reader's wording, not checked against the documents: set quieter than the
    evidence, which is what is checked; a long answer is set smaller */
 .answer-label { margin: 0 0 4px; color: var(--muted); font-size: 12px; }
@@ -1988,9 +2021,9 @@ dialog#settings::backdrop { background: rgba(0, 0, 0, .45); }
 .ev-no { display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 5px; border-radius: 11px;
   background: var(--marker); color: #1b2430; font-size: 12px; font-weight: 700; line-height: 1; text-decoration: none; }
 .ev-no.ref { min-width: 20px; height: 20px; font-size: 11px; }
-.st-part .ev-no, .ev-no.st-part { background: var(--surface); color: var(--ink); border: 2px dashed var(--marker); }
+.st-part .ev-no, .ev-no.st-part { background: var(--surface); color: var(--ink); border: 2px dashed var(--marker-line); }
 .st-none .ev-no, .ev-no.st-none { background: var(--rule); color: var(--ink); }
-a.ev-no:hover, a.ev-no:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+a.ev-no:hover { outline: 2px solid var(--blue); outline-offset: 1px; }
 .status { display: inline-block; padding: 0 8px; border-radius: 3px; font-size: 12px; font-weight: 700; line-height: 1.7; }
 .status.ok { background: var(--marker-soft); color: var(--ink); }
 .status.part { border: 1px dashed var(--warn); color: var(--warn); }
@@ -2009,11 +2042,12 @@ blockquote.under { margin: 8px 0 0; color: var(--ink); font-size: 14px; }
   color: var(--muted); font-size: 13px; }
 .source .file { color: var(--ink); font-weight: 700; }
 a.whole { color: var(--muted); font-size: 12px; }
-.closeup img { display: block; width: 100%; height: auto; background: #fff; border-left: 5px solid var(--marker); border-radius: 0 3px 3px 0; }
+.closeup img { display: block; width: 100%; height: auto; background: #fff; border-left: 5px solid var(--marker-line); border-radius: 0 3px 3px 0; }
 .st-part .closeup img { border-left-style: dashed; }
-blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid var(--marker); color: var(--muted); }
+blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid var(--marker-line); color: var(--muted);
+  overflow-wrap: anywhere; }
 
-.layout.has-rail { display: grid; grid-template-columns: 250px minmax(0, 1fr); max-width: 1340px; margin: 0 auto; }
+.layout.has-rail { display: grid; grid-template-columns: 260px minmax(0, 1fr); max-width: 1780px; margin: 0 auto; }
 .layout.has-rail .wrap { margin: 0; }
 .rail { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow-y: auto; padding: 28px 8px 28px 20px;
   scrollbar-width: thin; scrollbar-color: var(--rule) transparent; scrollbar-gutter: stable; }
@@ -2023,18 +2057,23 @@ blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid v
 .rail h2 { margin: 20px 0 6px; font-size: 13px; color: var(--muted); font-weight: 700; }
 .rail ol { list-style: none; margin: 0; padding: 0; }
 .rail .item { display: block; padding: 8px 10px; margin: 0 0 4px; border-left: 3px solid var(--rule);
-  border-radius: 0 4px 4px 0; color: inherit; text-decoration: none; }
-.rail .evidence-list .item { border-left-color: var(--marker); }
+  border-radius: 0 4px 4px 0; color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+.rail .group-head { margin: 12px 0 4px; font-size: 12px; font-weight: 700; line-height: 1.45; overflow-wrap: anywhere; }
+.rail .group:first-child .group-head { margin-top: 0; }
+.rail .evidence-list .item { border-left-color: var(--marker-line); }
 .rail a.item:hover, .rail a.item:focus-visible { background: var(--surface); }
+.rail a.item:focus-visible { outline-offset: -2px; }
 .rail .pg { display: block; color: var(--blue); font-weight: 700; font-size: 13px; }
 .rail .q { display: block; font-size: 13px; line-height: 1.55; }
 .rail .sec { display: block; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .rail .unplaced { border-left-color: var(--warn); }
 /* a document: its name, then the folder it is in */
-.place { display: block; word-break: break-all; }
+.place { display: block; overflow-wrap: anywhere; }
 .place .name { display: block; color: var(--ink); font-weight: 600; }
 .place .dir { display: block; color: var(--muted); font-size: 11px; line-height: 1.45; }
 .rail .place { font-size: 12px; line-height: 1.5; }
+.evidence .place .dir { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.rail .place .dir { display: none; }  /* the folder is in the item's title; under each item it buried the list */
 .rail .q.place { font-size: 13px; }  /* a candidate is named by its file */
 .rail .unplaced .pg { color: var(--warn); }
 .rail .no { display: inline-grid; place-items: center; min-width: 18px; height: 18px; margin-right: 6px; padding: 0 4px;
@@ -2042,16 +2081,16 @@ blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid v
 .rail .st-part { border-left-style: dashed; }
 .rail .st-part .pg { color: var(--warn); }
 .rail .st-none .no { background: var(--rule); color: var(--ink); }
-.rail a.item.reading { background: var(--surface); box-shadow: inset 3px 0 0 var(--blue); }
+.rail a.item.reading { background: var(--surface); box-shadow: inset 4px 0 0 var(--blue); }
 
 .region { margin: 56px 0 0; font-size: 20px; }
 .hit { margin: 28px 0 0; padding: 18px 0 8px; border-top: 3px solid var(--blue); scroll-margin-top: 16px; }
 .region + .hit { margin-top: 12px; }
-.hit h2 { margin: 0; font-size: 18px; line-height: 1.5; word-break: break-all; }
+.hit h2 { margin: 0; font-size: 18px; line-height: 1.5; overflow-wrap: anywhere; }
 .hit .crumb { margin: 2px 0 0; font-weight: 700; color: var(--blue); }
 .hit .path { margin: 4px 0 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; font-size: 12px; }
 .hit .path .copy { -webkit-user-select: all; user-select: all; cursor: text; padding: 1px 6px; color: var(--ink);
-  background: var(--bg); border: 1px solid var(--rule); border-radius: 3px; word-break: break-all; }
+  background: var(--bg); border: 1px solid var(--rule); border-radius: 3px; overflow-wrap: anywhere; }
 .hit .path .copy:hover { border-color: var(--blue); }
 .hit .path .hint { color: var(--muted); }
 .hit .path-ops { display: inline-flex; gap: 2px; }
@@ -2097,7 +2136,8 @@ blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid v
   background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; box-shadow: 0 8px 28px rgba(0, 0, 0, .3); }
 .copy-actions[hidden] { display: none; }
 .copy-actions button { border: 0; border-radius: 4px; padding: 7px 12px; text-align: left; background: none; }
-.copy-actions button:hover, .copy-actions button:focus-visible { background: color-mix(in srgb, var(--blue) 18%, transparent); outline: none; }
+.copy-actions button:hover, .copy-actions button:focus-visible { background: color-mix(in srgb, var(--blue) 18%, transparent); }
+.copy-actions button:focus-visible { outline-offset: -2px; }
 .copy-actions small { display: block; color: var(--muted); font-size: 12px; }
 .page.is-hit figcaption, .page.has-evidence figcaption { color: var(--ink); font-weight: 700; }
 .tag { margin-left: 8px; padding: 0 8px; border-radius: 3px; font-weight: 400; font-size: 12px; }
@@ -2105,18 +2145,19 @@ blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid v
 .ev-tag { background: var(--marker-soft); }
 .part-tag { border: 1px dashed var(--warn); color: var(--warn); }
 .page img { display: block; width: 100%; height: auto; background: #fff; border: 1px solid var(--rule); border-radius: 3px; }
-.page.has-partial img { border: 3px dashed var(--marker); }
+.page.has-partial img { border: 3px dashed var(--marker-line); }
 /* where a piece of evidence is framed on its page: its number at the frame's corner */
 .spot { position: absolute; z-index: 2; display: block; pointer-events: none; scroll-margin-top: calc(var(--pager-h, 52px) + 60px);
   scroll-margin-bottom: 80px; border-radius: 3px; }
-.spot-no { position: absolute; left: -12px; top: -12px; pointer-events: auto; display: inline-grid; place-items: center;
+.spot-no { position: absolute; right: calc(100% + 5px); top: -2px; pointer-events: auto; display: inline-grid; place-items: center;
   min-width: 22px; height: 22px; padding: 0 5px; border-radius: 11px; background: var(--marker); color: #1b2430;
   font-size: 12px; font-weight: 700; line-height: 1; box-shadow: 0 1px 3px rgba(0, 0, 0, .35); }
+.spot.edge .spot-no { right: auto; left: -2px; top: -26px; }  /* no room left of the frame: above it */
 .spot.st-part .spot-no { background: #fff; border: 2px dashed #b06a00; }
 .spot:target .spot-no, .spot.flash .spot-no { outline: 3px solid var(--blue); }
 .page.moved .spot, .page.moved .tag { display: none; }
 .page.is-hit img { border: 2px solid var(--blue); }
-.page.has-evidence img { border: 3px solid var(--marker); }
+.page.has-evidence img { border: 3px solid var(--marker-line); }
 .page:target figcaption { color: var(--blue); }
 details { margin: 12px 0 0; }
 summary { cursor: pointer; color: var(--blue); font-size: 14px; }
@@ -2127,7 +2168,7 @@ a.closeup:hover img { border-left-color: var(--blue); }
 .evidence { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 18px; align-items: start; margin: 16px 0 0; }
 .evidence + .evidence { padding-top: 16px; border-top: 1px solid var(--rule); }
 .evidence .source { margin: 0; flex-direction: column; align-items: flex-start; gap: 2px; }
-.evidence .source .file { word-break: break-all; }
+.evidence .source .file { overflow-wrap: anywhere; }
 .evidence .sheet, .evidence blockquote, .evidence .missing { margin-top: 0; }
 .evidence .sheet figcaption { display: none; }
 /* the line of reasoning: each step says what its place shows, then the conclusion */
@@ -2136,7 +2177,7 @@ a.closeup:hover img { border-left-color: var(--blue); }
   background: var(--marker); color: #1b2430; font-size: 14px; font-weight: 700; }
 .step .says { font-weight: 600; }
 .therefore { display: flex; gap: 12px; align-items: baseline; margin: 20px 0 0; padding-top: 16px;
-  border-top: 2px solid var(--marker); font-size: 19px; font-weight: 700; line-height: 1.5; }
+  border-top: 2px solid var(--marker-line); font-size: 19px; font-weight: 700; line-height: 1.5; }
 .therefore .so { flex: none; color: var(--muted); font-size: 15px; }  /* the sheet is already named in the source */
 a.quote { color: inherit; text-decoration: none; }
 a.quote:hover blockquote { border-left-color: var(--blue); }
@@ -2147,9 +2188,9 @@ a.quote:hover blockquote { border-left-color: var(--blue); }
 .extract { margin-top: 14px; }
 .extract .own { margin-top: 10px; }
 .extract h3 { margin: 0 0 6px; font-size: 14px; color: var(--muted); }
-.extract p { margin: 0; padding: 2px 10px; white-space: pre-wrap; word-break: break-word; max-width: 80em; }
+.extract p { margin: 0; padding: 2px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .extract p.hit-line { border-left: 3px solid var(--blue); }
-.extract p.answer-line { border-left: 3px solid var(--marker); }
+.extract p.answer-line { border-left: 3px solid var(--marker-line); }
 .extract .section { color: var(--muted); }
 .extract .section[open] { color: var(--ink); }
 mark { background: var(--term); color: inherit; border-radius: 2px; }
@@ -2169,7 +2210,6 @@ mark.ans { background: var(--marker-soft); font-weight: 700; }
 .history .a { display: block; }
 .history .a span { background: linear-gradient(transparent 60%, var(--marker-soft) 60%); }
 .history small { color: var(--muted); font-size: 12px; }
-
 .history .facts-line { display: block; margin: 2px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .history-list li { position: relative; }
 .history-list li.empty { color: var(--muted); }
@@ -2189,6 +2229,9 @@ mark.ans { background: var(--marker-soft); font-weight: 700; }
 .cite-ops button { line-height: 1.6; }
 .cite-ops .cite { margin-top: 0; }
 .cite-ops .cite-more { padding: 3px 7px; }
+/* a way past a document's page toolbars, seen only when Tab reaches it */
+.skip { position: absolute; left: -9999px; }
+.skip:focus { position: static; display: inline-block; margin: 0 0 6px; padding: 2px 10px; background: var(--surface);
 /* live reader (served pages only) */
 button { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--rule);
   border-radius: 4px; padding: 3px 10px; cursor: pointer; }
@@ -2210,7 +2253,7 @@ button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .page-img { position: relative; width: calc(var(--zoom, 1) * 100%); }
 body.zoom-fit .page { max-width: none; }
 body.zoom-fit .page-scroll { text-align: center; }
-body.zoom-fit .page-img { display: inline-block; width: auto; height: calc(100vh - var(--pager-h, 52px) - 16px); }
+body.zoom-fit .page-img { display: inline-block; width: auto; height: calc(100vh - var(--pager-h, 52px) - var(--qnav-h, 0px) - 24px); }
 body.zoom-fit .page-img img { width: auto; height: 100%; }
 .zoom { display: inline-flex; align-items: center; gap: 4px; }
 .zoom-now { min-width: 3.4em; text-align: center; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -2247,10 +2290,12 @@ dialog#toc::backdrop { background: rgba(0, 0, 0, .45); }
 .qnav { position: fixed; right: 12px; bottom: 12px; z-index: 25; display: flex; flex-wrap: wrap; gap: 4px; padding: 5px;
   max-width: calc(100vw - 24px); background: var(--surface); border: 1px solid var(--rule); border-radius: 8px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
-.qnav { opacity: .85; transition: opacity .15s; }  /* over the page: a little faint, still readable */
-.qnav:hover, .qnav:focus-within { opacity: 1; }
-body { padding-bottom: 56px; }  /* the end of the page is not left under the bar */
-html { scroll-padding-bottom: 64px; }  /* nor what a jump or Tab brings into view */
+/* the bar's height is measured into --qnav-h (0 once it sits in the side list), so neither the
+   end of the page nor what a jump or Tab brings into view is left under it */
+body { padding-bottom: calc(var(--qnav-h, 44px) + 12px); }
+html { scroll-padding-bottom: calc(var(--qnav-h, 44px) + 20px); }
+.rail .qnav.in-rail { position: sticky; top: 0; right: auto; bottom: auto; z-index: 1; max-width: none; margin: 0 0 14px;
+  padding: 6px 0 10px; box-shadow: none; background: var(--bg); border: 0; border-bottom: 1px solid var(--rule); border-radius: 0; }
 .qnav button { padding: 2px 8px; font-size: 12px; }
 .qnav button:disabled { opacity: .4; cursor: default; }
 .ev-pop { position: fixed; z-index: 40; width: min(420px, 92vw); padding: 10px 12px; color: var(--ink); background: var(--surface);
@@ -2261,7 +2306,7 @@ html { scroll-padding-bottom: 64px; }  /* nor what a jump or Tab brings into vie
   background: var(--marker); color: #1b2430; font-weight: 700; font-size: 11px; }
 .ev-pop .pop-status { color: var(--muted); font-weight: 700; }
 .ev-pop blockquote { margin: 6px 0 0; color: var(--ink); }
-.ev-pop .pop-where { margin: 6px 0 0; color: var(--muted); font-size: 12px; word-break: break-all; }
+.ev-pop .pop-where { margin: 6px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .ev-pop img { display: block; width: 100%; margin-top: 8px; background: #fff; }
 dialog#keys { padding: 16px 22px; color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; }
 dialog#keys::backdrop { background: rgba(0, 0, 0, .45); }
@@ -2277,7 +2322,8 @@ dialog#keys dd { margin: 0; }
   /* the answer, its evidence and the pages that hold it: nothing to press, nothing else */
   body { background: #fff; color: #000; }
   .rail, .pager, .trail, .qnav, #toast, .top-bar, [data-live], button, .static-only, .extract, details, .hit .path,
-  .hit .facts a, .page:not(.has-evidence):not(.has-partial), .hit:not(.cited), .region, .ev-pop { display: none !important; }
+  .hit .facts a, .page:not(.has-evidence):not(.has-partial), .hit:not(.cited), .region, .ev-pop, .find, .skip,
+  .cite-ops, .copy-actions, .copy-menu { display: none !important; }
   .layout.has-rail { display: block; }
   .wrap { max-width: none; padding: 0; }
   .answer { border-left-width: 3px; }
@@ -2285,6 +2331,20 @@ dialog#keys dd { margin: 0; }
   .page-img { width: 100% !important; }
   .page img, .closeup img { filter: none; }
   a { color: inherit; text-decoration: none; }
+}
+@media (forced-colors: active) {
+  .ev-no, .spot-no, .rail .no, .step .no, .ev-pop .pop-no { border: 1px solid CanvasText; }
+  .status, .tag { border: 1px solid CanvasText; }
+  mark, mark.ans, mark.same { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  mark.diff { forced-color-adjust: none; color: LinkText; }
+  .rail a.item.reading { outline: 2px solid Highlight; outline-offset: -2px; }
+  [aria-pressed="true"] { outline: 2px solid Highlight; outline-offset: 1px; }
+  .toc-list .here > button { outline: 2px solid Highlight; outline-offset: -2px; }
+  .sheet tr.hit-row td { outline: 1px solid Highlight; }
+  .extract p.hit-line, .extract p.answer-line { border-left-color: Highlight; }
+  .qnav, .find, .copy-actions, .copy-menu, .ev-pop { border: 1px solid CanvasText; }
+  ::highlight(find-all) { background-color: Highlight; color: HighlightText; }
+  ::highlight(find-now) { background-color: Mark; color: MarkText; }
 }
 @media (max-width: 1100px) {
   /* the list becomes a bar of page buttons pinned to the top */
@@ -2297,7 +2357,8 @@ dialog#keys dd { margin: 0; }
     border-radius: 4px 4px 0 0; background: var(--surface); }
   .rail .evidence-list .item { border-bottom-color: var(--marker); }
   .rail .candidate-list .pg:empty::before { content: "候補"; }
-  .rail .place .dir { display: none; }  /* a band across the top: the file's name is enough */
+  .rail .group, .rail .group > ol { display: contents; }
+  .rail .group-head { display: none; }  /* a band across the top: the items are enough */
   .rail .to-answer { white-space: nowrap; margin-right: 6px; }
   .layout.has-rail .page, .layout.has-rail .hit, .layout.has-rail .answer { scroll-margin-top: 56px; }
   .layout.has-rail .pager { top: var(--rail-h, 46px); }
@@ -2563,6 +2624,9 @@ APP_JS = r"""(() => {
     const capText = figure.querySelector(".cap-text");
     const caption = capText ? capText.textContent : "";
     const jumpInput = figure.querySelector("[data-jump] input");
+    // the picture's text names the evidence framed on it; a page turned to is named by its number only
+    const homeAlt = img.alt;
+    const altName = homeAlt.slice(0, Math.max(0, homeAlt.lastIndexOf(` p.${home}`)));
     let linked = false;  // the page's links and numbers are asked for once it comes near the window
     const trail = [];
     const outline = figure.querySelector(".trail");
@@ -2603,6 +2667,7 @@ APP_JS = r"""(() => {
           const a = document.createElement("a");
           a.className = "xref";
           a.href = "#";
+          a.tabIndex = -1;  // dozens on a contents page: the outline (目次) reaches them by keyboard
           a.title = `p.${link.page} へ移動`;
           a.style.left = link.x * 100 + "%";
           a.style.top = link.y * 100 + "%";
@@ -2638,7 +2703,7 @@ APP_JS = r"""(() => {
         figure.dataset.dpi = String(dpi);
         // the caption names the page now shown; the evidence tags and frames belong to the first one
         if (capText) capText.textContent = page === home ? caption : pageText(page);
-        img.alt = img.alt.replace(/p\.\d+$/, `p.${page}`);
+        img.alt = page === home ? homeAlt : `${altName} p.${page}`;
         back.hidden = trail.length === 0;
         homeButton.hidden = page === home;
         figure.classList.toggle("moved", page !== home);
@@ -2653,6 +2718,8 @@ APP_JS = r"""(() => {
         if (mine === request) {
           frame.classList.remove("loading");
           label.textContent = `${pageText(page)}${total ? " / " + total : ""}`;
+          if (page === home) placeBadges(frame);  // its numbers show again, placed for the size now
+          fixToolbar(figure.querySelector(".pager"));
         }
       }
     }
@@ -3328,6 +3395,91 @@ APP_JS = r"""(() => {
     }, () => {});
   }
 
+  // ---- the numbers on the pages: each just left of its frame, where it hides none of the quote;
+  // numbers that would overlap are set side by side, judged by where they fall on the screen
+  const BADGE_H = 22;
+  function placeBadges(frame) {
+    const boxes = all(".spot", frame).filter((spot) => spot.offsetParent)
+      .map((spot) => ({ badge: spot.querySelector(".spot-no"), x: spot.offsetLeft, y: spot.offsetTop }))
+      .sort((a, b) => a.y - b.y || a.x - b.x);
+    const placed = [];
+    for (const box of boxes) {
+      const w = box.badge.offsetWidth || BADGE_H;
+      let left, top;
+      if (box.x >= w + 6) { left = box.x - w - 5; top = Math.max(0, box.y - 2); }  // left of the frame
+      else if (box.y >= BADGE_H + 4) { left = Math.max(0, box.x - 2); top = box.y - BADGE_H - 4; }  // above it
+      else { left = box.x + 2; top = box.y + 2; }  // a frame in the page's very corner
+      // a clash moves the number further left, so it stays on its own frame's line; with no room
+      // left it goes below
+      const clash = () => placed.some((p) => Math.abs(p.left - left) < Math.max(p.w, w) + 2 && Math.abs(p.top - top) < BADGE_H - 3);
+      while (clash()) {
+        if (left - w - 3 >= 0) left -= w + 3;
+        else top += BADGE_H + 2;
+      }
+      placed.push({ left, top, w });
+      box.badge.style.right = "auto";
+      box.badge.style.left = `${left - box.x}px`;
+      box.badge.style.top = `${top - box.y}px`;
+    }
+  }
+  const resized = new ResizeObserver((entries) => entries.forEach((entry) => placeBadges(entry.target)));
+  all(".page-img").forEach((frame) => { if (frame.querySelector(".spot")) resized.observe(frame); });
+
+  // ---- each page's buttons are one toolbar: one Tab stop, the arrow keys move inside it. Pressed
+  // with the mouse, a button leaves the arrows to turn pages as before.
+  let lastInput = "key";
+  document.addEventListener("pointerdown", () => { lastInput = "pointer"; }, true);
+  document.addEventListener("keydown", (event) => { if (event.key === "Tab") lastInput = "key"; }, true);
+  const toolbarStops = (bar) => all("button, input", bar).filter((el) => !el.closest("[hidden]") && !el.disabled);
+  function fixToolbar(bar) {
+    if (!bar) return;
+    const stops = toolbarStops(bar);
+    const current = stops.find((el) => el.tabIndex === 0 && el.getAttribute("tabindex") === "0") || stops[0];
+    stops.forEach((el) => { el.tabIndex = el === current ? 0 : -1; });
+    all("button, input", bar).filter((el) => !stops.includes(el)).forEach((el) => { el.tabIndex = -1; });
+  }
+  all(".pager").forEach((bar) => {
+    const figure = bar.closest("figure.page");
+    const cap = figure && figure.querySelector(".cap-text");
+    bar.setAttribute("role", "toolbar");
+    bar.setAttribute("aria-label", `${cap ? cap.textContent : "ページ"} の操作（← → で移動）`);
+    fixToolbar(bar);
+    bar.addEventListener("focusin", (event) => {
+      bar.dataset.by = lastInput;
+      toolbarStops(bar).forEach((el) => { el.tabIndex = el === event.target ? 0 : -1; });
+    });
+    bar.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.target.closest("input") || bar.dataset.by === "pointer") return;
+      event.preventDefault();
+      event.stopPropagation();
+      const stops = toolbarStops(bar);
+      const i = stops.indexOf(event.target);
+      const to = event.key === "Home" ? 0 : event.key === "End" ? stops.length - 1
+        : (i + (event.key === "ArrowRight" ? 1 : stops.length - 1)) % stops.length;
+      if (stops[to]) stops[to].focus();
+    });
+  });
+
+  // ---- past a document's pages in one Tab: 「次の資料へ」, seen when Tab reaches it
+  const cards = all("article.hit");
+  cards.forEach((card, i) => {
+    const next = cards[i + 1];
+    const header = card.querySelector(":scope > header");
+    if (!next || !header || !card.querySelector(".pager")) return;
+    const skip = document.createElement("a");
+    skip.className = "skip";
+    skip.href = `#${next.id}`;
+    skip.textContent = "次の資料へ";
+    skip.addEventListener("click", (event) => {
+      event.preventDefault();
+      next.tabIndex = -1;
+      next.scrollIntoView({ block: "start" });
+      next.focus({ preventScroll: true });
+    });
+    header.after(skip);
+  });
+
   // ---- the history page: narrow the list, keep a question from being deleted, delete one
   const historyList = document.querySelector(".history-list");
   if (historyList) {
@@ -3426,6 +3578,7 @@ APP_JS = r"""(() => {
     }
     dialog.showModal();
   };
+  if (!isView) document.body.style.setProperty("--qnav-h", "0px");  // the history page has no bar
   if (isView) {
     // reachable however far down the page is read: the questions, the history and the settings
     const bar = document.createElement("nav");
@@ -3450,6 +3603,25 @@ APP_JS = r"""(() => {
     button("?", "キーの一覧", showKeys);
     older.disabled = newer.disabled = true;
     document.body.appendChild(bar);
+    // On a wide window the bar heads the side list, where it covers nothing; elsewhere it floats
+    // and its height is kept free at the end of the page and under what a jump brings into view.
+    const rail = document.querySelector(".layout.has-rail > .rail");
+    const wide = matchMedia("(min-width: 1101px)");
+    const measureBar = () => {
+      const inRail = bar.classList.contains("in-rail");
+      document.body.style.setProperty("--qnav-h", `${inRail ? 0 : bar.offsetHeight}px`);
+      if (rail) rail.style.scrollPaddingTop = inRail ? `${bar.offsetHeight + 8}px` : "";
+    };
+    const placeBar = () => {
+      const inRail = Boolean(rail && wide.matches);
+      if (inRail && bar.parentNode !== rail) rail.prepend(bar);
+      else if (!inRail && bar.parentNode !== document.body) document.body.appendChild(bar);
+      bar.classList.toggle("in-rail", inRail);
+      measureBar();
+    };
+    placeBar();
+    wide.addEventListener("change", placeBar);
+    new ResizeObserver(measureBar).observe(bar);
     loadAround = (first) => bridge().then((api) => api.questions(name)).then((found) => {
       around = found;
       older.disabled = !found.older;
