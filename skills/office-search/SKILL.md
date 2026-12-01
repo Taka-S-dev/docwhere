@@ -93,8 +93,7 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
    docwhere search config 設定コマンド configuration --in "D:\docs\仕様書" --json --keep-changed
    ```
 
-   Pass `--keep-changed` until the user decides otherwise (see "Files changed since they
-   were read" below).
+   Pass `--keep-changed` until the user decides otherwise (its notice asks them; step 5).
 
    Add `--all` when every term must appear (narrowing), `--ext pdf,docx` to limit formats,
    `-n 20` for more results. Later searches take well under a second. With `--all`, a
@@ -107,6 +106,9 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
    - A term is matched as written: quote words that must stay together (`"接続 タイムアウト"`).
    - `--not WORD` (repeatable) leaves out sections containing it, or files whose path below the searched folder does:
      `--not 旧版 --not 検討資料` when old or draft material crowds the hits ("旧版は除いて").
+     Never write `-旧版`: a word starting with `-` is read as an option. To search for a word
+     that starts with `-`, put every option first and the terms after `--`
+     (`docwhere search --json --keep-changed -- -verbose`); an option after `--` is refused.
    - `--name` matches file names (and their folders) instead of the text, for "〜という名前の
      資料どこ？"; it also lists files not read yet or unreadable. Hits are files, not sections.
    - `--regex` takes regular expressions for things of a fixed shape, case ignored: error codes
@@ -114,43 +116,16 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
      matched, so "どんなエラーコードがある？" is answered by listing them. Quote the pattern.
    - `--once` when the user does not want the folder kept ("一度見るだけ", "残さないで", a USB
      drive or someone else's share): a folder not indexed before leaves the index a day later,
-     so show, view and open still work in this conversation. The JSON's `once` says when, and
-     which folders were already indexed and so are kept; say so in one line.
+     so show, view and open still work in this conversation. Its notice says when.
 
-   **A folder not read yet.** The first search on a new folder (or after many files changed)
-   waits at most 20 seconds, then answers from the files read so far and leaves the rest to a
-   background reader, which keeps going after the command returns (legacy .doc/.ppt are
-   converted through Office, about a second each, unless read without Office). The JSON's `reading` says how much the
-   search saw: `complete` is true once every file was read; while it is false, `read` of
-   `files` were searched, `remaining` are not yet, `remaining_types` tells which kinds and
-   `about_seconds_left` how long reading should take. `reading` is always there; never take
-   a missing field for a finished read. With `complete: false`:
-   - Start or end the answer with 「<files> 件中 <read> 件を読んだ時点の答えです（残りは主に
-     .doc、あと約◯分）」.
-   - Nothing found: never say it is not written. Say the answer may be in the files not read
-     yet, and ask 「全件で探すなら、読み終わるのを待って探し直します（あと約◯分）。待ちますか？」.
-   - Thorough mode, or the user asked to search everything ("全部", "漏れなく"): ask the same
-     before answering.
-   - The user agrees: search again with `--wait-all`, which waits until every file is read
-     (stderr gets a progress line every 10 seconds). If your shell's time limit is shorter
-     than the wait, do not wait: tell the user how long it will take and to ask again then;
-     the reader keeps going meanwhile and nothing read is lost.
-   `docwhere status` shows the reader's progress, `docwhere index --stop` stops it (what it
-   read is kept; the next search continues). A file that takes over 3 minutes is given up
-   and listed in `unreadable`; the rest is still read.
-
-   **Files changed since they were read.** A document edited since docwhere read it often
-   still says the same thing on the question asked, so do not make the user wait for it to be
-   read again without asking. With `--keep-changed`, such files are searched as last read
-   (new files are still read). The JSON's `changed` has `count`, `kept` and the first `files`;
-   a hit from such a file has `changed_since_read: true`.
-   - `changed.kept` is true and you have not asked yet in this conversation: answer from what
-     was read, and end with one question: 「前回読んだ後に更新されたファイルが <count> 件あります
-     （<names, up to 3>）。読み直して探し直しますか？」. An answer that rests on a hit with
-     `changed_since_read` says so: 「（<file> は更新前の内容です）」.
-   - The user says yes: search again without `--keep-changed`, and leave it off for the rest
-     of this conversation. No: keep passing it and do not ask again in this conversation.
-   - Ask once per conversation; a new conversation asks again.
+   **Not everything read yet.** The first search of a new folder (or after many files changed)
+   waits at most 20 seconds, then answers from the files read so far; a background reader goes
+   on after the command returns. `reading.complete` is then false and a `reading_incomplete`
+   notice says how far (step 5). While it is false and nothing is found, never say it is not
+   written. In thorough mode, or when the user asked for 全部 / 漏れなく, ask its question before
+   answering. If your shell's time limit is shorter than the wait, do not run its `then`: say
+   how long reading takes and to ask again then (nothing read is lost). Details:
+   `references/notices.md`.
 
 3. **Judge the hits, do not just relay them.** Each hit has:
    - `crumb` (heading path) and `location` (`p.12`, `slide 4`, `Sheet!D5`, `L40`; empty for
@@ -250,8 +225,8 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
    When there are no hits at all, `pictures_unread` gives the number of such pictures in the
    files searched and the files with the most. It does not say the answer is in one. Search
    again with a heading-like wording (`エラーコード`, `一覧`) to reach the section, then judge by
-   that hit's `pictures`. When the answer stays not found, say that words inside pictures are
-   not searched, with the count, instead of saying the documents do not mention it.
+   that hit's `pictures`. When the answer stays not found, its notice says that words inside
+   pictures are not searched; never say the documents do not mention it.
 
    **Reading on.** When none of the hits answers and `matched` says more sections matched than
    were listed, read past them before searching otherwise:
@@ -291,28 +266,16 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
      says the quote is not word for word in the section, fix the quote.
    - In quick mode keep it to a few lines.
 
-5. **Report what could not be searched.** The JSON's `unreadable` lists every file in the
-   folder that docwhere could not read (scanned PDFs without text, password-protected or broken
-   files, files given up after taking too long) — not only new failures. When `unreadable_count` is above zero, end the answer with
-   one line naming them (or the count, if many), because the answer could be in one of them.
-   Never say that every file was searched when this list is not empty.
-   `partly_unreadable` lists files that were read but have pages no search reaches (scanned
-   pages in a PDF that has text elsewhere; `note` names the pages). Treat them the same way:
-   when the answer is not found, or the user asks whether everything was searched, name them.
-   `unlisted` names folders that could not be listed just now (no permission, a network share
-   that dropped): what was read of them before is still searched, new files in them are not.
-   Name them in the answer the same way.
-   `unreachable` names indexed folders that could not be reached at all (a drive or share not
-   connected): nothing in them was searched. Name them, and never say every folder was searched.
-   `disk_low` is set when the drive holding the index is nearly full (`free_gb`): new and changed
-   files are not read until space is freed. Say so in one line when it is set.
-   Likewise `excludes`: the patterns that applied to the searched folders, each with
-   `left_out`, the folders and files it kept out of this search (see `references/exclude.md`).
-   When any `left_out` is above zero, end the answer with one line saying so —
-   「除外中：旧版（3 か所）、*_bak*（1 件）は検索していません」 — because the answer could be
-   in one of them, and the user may have forgotten the pattern. When nothing fits, offer to
-   search them by removing the pattern. When `excluded_roots` is not empty, the folder the
-   user asked about is itself excluded: say so first, before any answer.
+5. **Say what was not searched: `notices`.** The JSON's `notices` lists, already worded for
+   the user, what this search could not see or left out: files not read yet, files changed
+   since they were read, unreadable files, folders not reachable or not listed, exclusions, a
+   full index drive, `--once`. Write each `say` as it is at the end of the answer (one with
+   `first: true` before the answer). Ask each `ask` once per conversation; on yes, run its
+   `then` (a ready command) and answer again; on no, do not ask it again in this conversation.
+   A yes to the `changed_kept` question also means leaving `--keep-changed` off from then on.
+   While any notice is there, never say that every file or folder was searched. An empty
+   `notices` adds nothing. What each kind means, and the fields behind it:
+   `references/notices.md`.
 
 6. **Offer to remember a hard find.** When the answer took re-searching, or sits somewhere
    its wording would not lead (a different term, an appendix, a document of another kind),
@@ -327,6 +290,12 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
      section at its spot — Acrobat at the page, Word with the paragraph selected, Excel with the
      cell selected, PowerPoint at the slide, VS Code at the line. Add `--term 語` for the word to
      land on. (`docwhere open N` opens hit N of the *last* search, whoever ran it.)
+
+## When a command fails
+
+With `--json`, a failure prints `{"error": {"code": ..., "message": ...}}` on stdout and exits
+2. `nothing_indexed`: ask once for the folder (step 1). `no_section`: the id is gone because the
+file was read again; search again. Anything else: tell the user the message in plain words.
 
 ## When something does not work on this PC
 

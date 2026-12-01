@@ -43,26 +43,71 @@ SECONDS_PER_FILE = 0.3
 SECONDS_PER_CONVERSION = 1.5  # a legacy .doc/.xls/.ppt, converted through Office
 
 
+class Refused(LookupError):
+    """A command that cannot go on, with ``code``: the reason as the --json error names it."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class _Parser(argparse.ArgumentParser):
+    """Says a mistyped command as JSON when --json was asked for, so an agent reading stdout
+    learns what was wrong instead of getting nothing."""
+
+    json_errors = False
+
+    def error(self, message: str):
+        if _Parser.json_errors:
+            _say_error("usage", f"{message} (see: {self.prog} --help)", True)
+            sys.exit(2)
+        super().error(message)
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if stream is not None:  # none when started without a console (a link opened from another program)
             stream.reconfigure(encoding="utf-8", errors="replace")  # cp932 consoles would choke on some characters
+    argv = list(sys.argv[1:] if argv is None else argv)
+    _Parser.json_errors = "--json" in argv  # also after "--", where it is refused (see cmd_search)
     args = _parser().parse_args(argv)
+    args.argv = argv
+    as_json = getattr(args, "json", False) or _Parser.json_errors
     try:
         return args.func(args)
     except (FileNotFoundError, NotADirectoryError, LookupError, PermissionError, LowDisk, NewerIndex) as e:
-        print(f"docwhere: {e}", file=sys.stderr)
-        return 2
+        return _say_error(_error_code(e), str(e), as_json)
     except sqlite3.OperationalError as e:
         if "locked" not in str(e) and "busy" not in str(e):
             raise
-        print("docwhere: the index is being updated by another docwhere and stayed busy; try again in a moment",
-              file=sys.stderr)
-        return 2
+        return _say_error("index_busy", "the index is being updated by another docwhere and stayed busy;"
+                          " try again in a moment", as_json)
+    except KeyboardInterrupt:
+        print("\ndocwhere: stopped; what was read so far is kept in the index", file=sys.stderr)
+        return 130
+
+
+def _error_code(e: Exception) -> str:
+    if isinstance(e, Refused):
+        return e.code
+    for kind, code in ((NotADirectoryError, "not_a_folder"), (FileNotFoundError, "not_found"),
+                       (PermissionError, "not_allowed"), (LowDisk, "disk_low"), (NewerIndex, "newer_index")):
+        if isinstance(e, kind):
+            return code
+    return "refused"
+
+
+def _say_error(code: str, message: str, as_json: bool) -> int:
+    """An error, on stderr; with --json, as {"error": {...}} on stdout, where the answer would be."""
+    if as_json:
+        print(json.dumps({"error": {"code": code, "message": message}}, ensure_ascii=False))
+    else:
+        print(f"docwhere: {message}", file=sys.stderr)
+    return 2
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="docwhere",
         description="Search PDF, Word, Excel, PowerPoint and text files section by section, then open the hit.",
     )
@@ -92,8 +137,8 @@ def _parser() -> argparse.ArgumentParser:
                    help="search the terms as written only: no other wordings (サーバ / サーバー, ログイン / ログオン, "
                         "the lines of synonyms.csv beside the index)")
     p.add_argument("--ext", help="restrict to extensions, e.g. pdf,docx")
-    p.add_argument("-n", "--limit", type=int, default=10)
-    p.add_argument("--per-file", type=int, default=3, help="max hits per file (default 3)")
+    p.add_argument("-n", "--limit", type=int, default=10, help="hits to list (default 10)")
+    p.add_argument("--per-file", type=int, default=3, help="hits to list from one file at most (default 3)")
     p.add_argument("--no-update", action="store_true", help="search the index as is, skip the change scan")
     p.add_argument("--once", action="store_true",
                    help="do not keep the searched folders: one not indexed before is dropped from the index a day "
@@ -104,15 +149,17 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--wait", type=float, default=WAIT, metavar="SEC",
                    help=f"seconds to wait for new files to be read before answering from what is read (default {WAIT})")
     p.add_argument("--wait-all", action="store_true", help="wait until every file is read, however long it takes")
-    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--json", action="store_true", help="machine-readable output; its notices say what the answer "
+                   "should tell the user (files not read yet, left out, unreadable)")
     p.add_argument("--view", action="store_true", help="also open the hits as an HTML page (see view)")
     _view_options(p, "with --view: ")
-    p.set_defaults(func=cmd_search)
+    # a term that is one of these was typed after "--", where options are taken as words
+    p.set_defaults(func=cmd_search, options=frozenset(p._option_string_actions))
 
     p = sub.add_parser("show", help="print the full section of hit N from the last search")
-    p.add_argument("n", type=int, nargs="?")
+    p.add_argument("n", type=int, nargs="?", help="hit number from the last search (or give --id)")
     p.add_argument("--id", type=int, help="section id from search --json (safe when several searches run at once)")
-    p.add_argument("-C", "--context", type=int, default=0, help="also print this many neighbouring chunks")
+    p.add_argument("-C", "--context", type=int, default=0, help="also print this many sections before and after")
     p.add_argument("--page", metavar="P",
                    help="show page P of the hit's PDF instead of the hit: the number printed on the page, as the "
                         "manual's own \"see page 5021\" means it (p5023 for the page counted from the file's start)")
@@ -121,8 +168,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("-L", "--lines", type=int, default=2, help="with --grep: lines printed either side of a match (default 2)")
     p.set_defaults(func=cmd_show)
 
-    p = sub.add_parser("open", help="open hit N from the last search at its location")
-    p.add_argument("n", type=int, nargs="?")
+    p = sub.add_parser("open", help="open hit N from the last search at its location, in the app for its kind")
+    p.add_argument("n", type=int, nargs="?", help="hit number from the last search (or give --id)")
     p.add_argument("--id", type=int, help="section id from search --json, instead of the hit number")
     p.add_argument("--term", action="append", default=[], help="with --id: the word to land on in the section")
     p.set_defaults(func=cmd_open)
@@ -159,7 +206,8 @@ def _parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_snap)
 
     p = sub.add_parser("viewer", help="where view pages open (window, the default, or browser), the window's title, the PDF app")
-    p.add_argument("where", choices=["window", "browser", "status", "title", "pdf"])
+    p.add_argument("where", choices=["window", "browser", "status", "title", "pdf"],
+                   help="window or browser: where view pages open; status: which it is; title, pdf: see VALUE")
     p.add_argument("value", nargs=argparse.REMAINDER, help="title: the window's name (default Reference). "
                    "pdf: the program and its arguments, {page} and {file} filled in "
                    r'(e.g. "D:\Tools\SumatraPDF.exe" -reuse-instance -page {page} {file}), or auto')
@@ -182,7 +230,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("-n", type=int, default=50, help="files to check, spread over all found (default 50; 0: every file)")
     p.add_argument("--show", action="store_true", help="also print the first line that differs in each file")
     p.add_argument("--enable", action="store_true", help="when no file read differently, turn on doc-reader fast")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_doc_check)
 
     p = sub.add_parser("reader", help=argparse.SUPPRESS)  # the background reader (started by search)
@@ -209,10 +257,10 @@ def _parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_clean)
 
     p = sub.add_parser("index", help="build or update the index for folders")
-    p.add_argument("roots", type=Path, nargs="*")
+    p.add_argument("roots", type=Path, nargs="*", help="the folders to read; the command waits until they are read")
     p.add_argument("--rebuild", action="store_true", help="drop and re-extract everything under the folders")
     p.add_argument("--stop", action="store_true", help="stop the background reading started by searches")
-    p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--workers", type=int, default=None, help="files read at once (default: by CPUs and free memory)")
     p.add_argument("--timeout", type=float, default=FILE_TIMEOUT,
                    help=f"seconds one file may take before it is given up as unreadable (default {FILE_TIMEOUT})")
     p.set_defaults(func=cmd_index)
@@ -228,15 +276,15 @@ def _parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_exclude)
 
     p = sub.add_parser("forget", help="delete the index of folders and their exclusions (rebuilt by the next search there)")
-    p.add_argument("roots", type=Path, nargs="+")
+    p.add_argument("roots", type=Path, nargs="+", help="indexed folders, as status lists them")
     p.set_defaults(func=cmd_forget)
 
     wiki_cli.register(sub)
     doctor.register(sub)
 
-    p = sub.add_parser("status", help="indexed folders and files that could not be read")
+    p = sub.add_parser("status", help="indexed folders, the background reading's progress, and files that could not be read")
     p.add_argument("--errors", action="store_true", help="list unreadable files")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_status)
     # commands docwhere starts for itself: not listed in --help (argparse lists them as ==SUPPRESS==)
     sub._choices_actions = [a for a in sub._choices_actions if a.help != argparse.SUPPRESS]
@@ -275,12 +323,19 @@ def cmd_search(args) -> int:
         suggest_parts,
     )
 
+    if typed := [t for t in args.terms if t in args.options]:
+        # only after "--" can an option become a term: --json there would quietly be searched for
+        raise Refused("option_after_terms", f"{typed[0]} is after --, where everything is a search term: put the"
+                      " options before -- and only the terms after it")
+    for term in args.terms:
+        if term.startswith("-") and term[1:2].isalpha() and not args.regex:
+            print(f"searching {term} as written; to leave out sections with {term[1:]}, use --not {term[1:]}",
+                  file=sys.stderr)
     if args.regex:
         try:
             compile_patterns(args.terms)  # a mistyped pattern fails before any reading
         except PatternError as e:
-            print(f"docwhere: {e}", file=sys.stderr)
-            return 2
+            raise Refused("bad_pattern", str(e)) from None
     index = Index(args.db)
     # dropped before the folders to search are listed: listed first, a folder past its time was
     # searched without --once and so kept for good, the opposite of what --once asked
@@ -299,9 +354,10 @@ def cmd_search(args) -> int:
                 unreachable.append(str(p))
                 print(f"not searched, not reachable now: {p}", file=sys.stderr)
         if not roots and indexed:
-            raise LookupError("no folder to search: none of the indexed folders can be reached now")
+            raise Refused("unreachable", "no folder to search: none of the indexed folders can be reached now"
+                          f" ({', '.join(unreachable)})")
     if not roots:
-        raise LookupError("no folder to search: nothing is indexed yet, so name one with --in DIR")
+        raise Refused("nothing_indexed", "no folder to search: nothing is indexed yet, so name one with --in DIR")
     once = None
     if args.once and not args.no_update:
         # only what this index did not keep already: a folder indexed for good stays so
@@ -448,6 +504,8 @@ def cmd_search(args) -> int:
         if once is not None:
             # dropped_after: when the folders leave the index; kept: folders indexed before, not dropped
             out["once"] = {"dropped_after": _when(once["until"]), "folders": once["folders"], "kept": once["kept"]}
+        # what the answer has to tell the user, worded for it: the fields above stay for the details
+        out["notices"] = _notices(args, out, unreadable, partly)
         # no indent and no spaces: an agent reads every character of it, a person pipes it to a viewer
         print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
         return 0
@@ -509,6 +567,121 @@ def cmd_search(args) -> int:
     if names := _wiki_names(index.path):
         print(f"also added: wiki {', '.join(names)}; search it with: docwhere wiki search", file=sys.stderr)
     return 0
+
+
+def _notices(args, out: dict, unreadable: list, partly: list) -> list[dict]:
+    """The search's caveats as the answer should put them: ``say`` a sentence to end the answer
+    with (``first``: to begin it with), ``ask`` a question to ask once, ``then`` the command that
+    does what the question offers. Fields of ``out`` they come from stay as they are."""
+    notices: list[dict] = []
+    found = bool(out["hits"])
+
+    def add(kind: str, say: str, ask: str = "", then: str = "", first: bool = False) -> None:
+        if UNQUOTABLE in then:  # a word a shell would read otherwise: better no command than a wrong one
+            then = ""
+        notices.append({"kind": kind, "say": say} | ({"ask": ask} if ask else {}) | ({"then": then} if then else {})
+                       | ({"first": True} if first else {}))
+
+    for e in out["excluded_roots"]:
+        add("excluded_root", f"{e['root']} は、{e['set_on']} に設定した除外「{e['pattern']}」に当たるため、中を探していません。",
+            "除外をやめて探し直しますか？", f"{_exclude_removal(e['set_on'], e['pattern'])} ; {_again(args)}", first=True)
+    reading = out["reading"]
+    if reading["complete"] is False:
+        left = _jp_duration(reading["about_seconds_left"])
+        kinds = "・".join(list(reading["remaining_types"])[:2])
+        say = f"{reading['files']} 件中 {reading['read']} 件を読んだ時点の答えです（残りは主に {kinds}、あと{left}）。"
+        if not found:
+            say += "まだ読んでいないファイルに書かれているかもしれません。"
+        add("reading_incomplete", say, f"全件で探すなら、読み終わるのを待って探し直します（あと{left}）。待ちますか？",
+            _again(args, drop={"--wait": True, "--wait-all": False}, add=["--wait-all"]))
+    changed = out["changed"]
+    if changed and changed["kept"]:
+        names = _names(changed["files"], changed["count"])
+        say = f"前回読んだ後に更新されたファイルが {changed['count']} 件あり、更新前の内容で探しました（{names}）。"
+        if old := sorted({Path(h["path"]).name for h in out["hits"] if h.get("changed_since_read")}):
+            say += f"{'、'.join(old)} は更新前の内容です。"
+        add("changed_kept", say, "読み直して探し直しますか？", _again(args, drop={"--keep-changed": False}))
+    if out["unreachable"]:
+        add("unreachable", f"つながっていないため探していないフォルダがあります: {'、'.join(out['unreachable'])}。")
+    if out["unlisted"]:
+        add("unlisted", f"一覧できなかったフォルダがあり、その中の新しいファイルは探していません: {'、'.join(out['unlisted'])}。")
+    if unreadable:
+        add("unreadable", f"読めなかったファイルが {len(unreadable)} 件あり、その中は探していません"
+            f"（{_names([p for p, _ in unreadable], len(unreadable))}）。")
+    if partly and not found:
+        add("partly_unreadable", f"一部のページを読めないファイルが {len(partly)} 件あり、そのページは探していません"
+            f"（{_names([p for p, _ in partly], len(partly))}）。")
+    if left_out := [e for e in out["excludes"] if e["left_out"]]:
+        listed = "、".join(f"{e['pattern']}（{e['left_out']} か所）" for e in left_out)
+        removal = " ; ".join(_exclude_removal(e["set_on"], e["pattern"]) for e in left_out)
+        add("excludes", f"除外中: {listed} は探していません。",
+            *(("除外をやめて探し直しますか？", f"{removal} ; {_again(args)}") if not found else ()))
+    if (low := out["disk_low"]) is not None:
+        add("disk_low", f"インデックスのドライブの空きが少ないため（残り {low['free_gb']} GB）、新しいファイルと更新されたファイルを"
+            "読んでいません。空きを増やすと続きから読みます。")
+    if once := out.get("once"):
+        say = f"{'、'.join(once['folders'])} はインデックスに残さず、{once['dropped_after']} より後に外します。" if once["folders"] else ""
+        if once["kept"]:
+            say += f"{'、'.join(once['kept'])} は前からインデックスにあるので残します。"
+        add("once", say)
+    if pictures := out["pictures_unread"]:
+        add("pictures_unread", f"画像の中の文字は探していません（探したファイルに画像が {pictures['pictures']} 枚、"
+            f"{pictures['pages']} ページにあります）。")
+    return notices
+
+
+def _names(paths: list[str], count: int, shown: int = 3) -> str:
+    """Up to ``shown`` file names, and how many more there are."""
+    names = "、".join(Path(p).name for p in paths[:shown])
+    return names + (f" ほか {count - shown} 件" if count > shown else "")
+
+
+def _jp_duration(seconds: float) -> str:
+    if seconds < 60:
+        return "1 分足らず"
+    minutes = round(seconds / 60)
+    return f"約 {minutes} 分" if minutes < 60 else f"約 {minutes // 60} 時間 {minutes % 60} 分"
+
+
+def _again(args, drop: dict[str, bool] | None = None, add: tuple | list = ()) -> str:
+    """This command as typed, without the options in ``drop`` (mapped to whether each takes a
+    value) and with ``add`` put in before the terms."""
+    drop = drop or {}
+    words, skip = [], False
+    for i, word in enumerate(args.argv):
+        if skip:
+            skip = False
+            continue
+        if "--" in args.argv[:i]:
+            words.append(word)
+            continue
+        name = word.split("=", 1)[0]
+        if name in drop:
+            skip = drop[name] and "=" not in word
+            continue
+        words.append(word)
+    at = words.index(args.command) + 1 if args.command in words else len(words)
+    words[at:at] = list(add)
+    return " ".join(["docwhere", *(_shell_word(w) for w in words)])
+
+
+def _exclude_removal(folder: str, pattern: str) -> str:
+    return " ".join(["docwhere", "exclude", _shell_word(folder), "--remove", _shell_word(pattern)])
+
+
+UNQUOTABLE = "\x00"  # in a command: a word no quoting reads back alike in both shells
+
+
+def _shell_word(word: str) -> str:
+    """``word`` as PowerShell and a POSIX shell both read it back: bare when it is plain,
+    otherwise in single quotes, inside which both take $, ` and " literally. A word holding a
+    single quote or a control character has no such form: UNQUOTABLE, and no command is given."""
+    if word and all(c.isalnum() or c in "_.:\\/%+=-" for c in word):
+        return word
+    # PowerShell also ends a quoted word at the typographic single quotes
+    if any(c in "'‘’‚‛" or ord(c) < 32 or 127 <= ord(c) < 160 for c in word):
+        return UNQUOTABLE
+    return f"'{word}'"
 
 
 def _when(seconds: float) -> str:
@@ -611,13 +784,13 @@ def cmd_show(args) -> int:
     elif args.n is not None:
         chunk_id = _last_hit(index, args.n)["chunk_id"]
     else:
-        raise LookupError("give a hit number N or --id")
+        raise Refused("usage", "give a hit number N or --id")
     if args.page:
         chunk_id = _section_on_page(index, chunk_id, args.page)
     rows = index.chunk_with_neighbors(chunk_id, args.context)
     if not rows:
-        raise LookupError(f"no section with id {chunk_id}; search again" if args.id is not None
-                          else "the index changed since that search; search again")
+        raise Refused("no_section", f"no section with id {chunk_id}; search again" if args.id is not None
+                      else "the index changed since that search; search again")
     wanted = [norm(w).lower() for w in args.grep if norm(w)]
     print(f"# {Path(rows[0]['path']).name}\n# {rows[0]['path']}")
 
@@ -688,12 +861,12 @@ def cmd_open(args) -> int:
     if args.id is not None:
         rows = index.chunk_with_neighbors(args.id)
         if not rows:
-            raise LookupError(f"no section with id {args.id}; search again")
+            raise Refused("no_section", f"no section with id {args.id}; search again: ids change when a file is read again")
         hit = section_hit(rows[0], args.term, 1).to_dict()
     elif args.n is not None:
         hit = _last_hit(index, args.n)
     else:
-        raise LookupError("give a hit number N or --id")
+        raise Refused("usage", "give a hit number N or --id")
     print(f"{Path(hit['path']).name}: {for_command_line(open_at(hit['path'], hit['anchor'], pdf_app(index.path)))}")
     return 0
 
@@ -712,14 +885,14 @@ def cmd_link(args) -> int:
     if args.url:
         return _open_link(args)
     if args.id is None:
-        raise LookupError("give --id (the section id from search --json), or --register / --unregister")
+        raise Refused("usage", "give --id (the section id from search --json), or --register / --unregister")
     from docwhere.search import location_label, section_hit
     from docwhere.viewer import quote_anchor, quote_match
 
     index = Index(args.db)
     rows = index.chunk_with_neighbors(args.id)
     if not rows:
-        raise LookupError(f"no section with id {args.id}; search again")
+        raise Refused("no_section", f"no section with id {args.id}; search again: ids change when a file is read again")
     row, quote = rows[0], norm(args.quote)
     state, shared = quote_match(quote, row["body"]) if quote else ("", 0)
     anchor = quote_anchor(row, quote, shared if state == "partial" else None) if state else None
@@ -796,12 +969,12 @@ def cmd_view(args) -> int:
     index = Index(args.db)
     if args.id:
         if args.n:
-            raise LookupError("give hit numbers or --id, not both")
+            raise Refused("usage", "give hit numbers or --id, not both")
         hits = []
         for chunk_id in args.id:
             rows = index.chunk_with_neighbors(chunk_id)
             if not rows:
-                raise LookupError(f"no section with id {chunk_id}; search again")
+                raise Refused("no_section", f"no section with id {chunk_id}; search again: ids change when a file is read again")
             hits.append(section_hit(rows[0], args.term, len(hits) + 1).to_dict())
         terms, reading = args.term or sorted({t for h in hits for t in h["terms"]}), None
     else:
@@ -819,14 +992,14 @@ def cmd_snap(args) -> int:
     if args.id is not None:
         rows = index.chunk_with_neighbors(args.id)
         if not rows:
-            raise LookupError(f"no section with id {args.id}; search again")
+            raise Refused("no_section", f"no section with id {args.id}; search again: ids change when a file is read again")
         path, anchors, terms = rows[0]["path"], json.loads(rows[0]["anchors"]), args.term
         anchor = anchors[0] if anchors else {}
     elif args.n is not None:
         hit = _last_hit(index, args.n)
         path, anchor, terms = hit["path"], hit["anchor"], hit["terms"]
     else:
-        raise LookupError("give a hit number N or --id")
+        raise Refused("usage", "give a hit number N or --id")
     if not path.lower().endswith(".pdf") or "page" not in anchor:
         raise LookupError("page images are only available for PDF hits; use docwhere show")
     folder = index.path.with_name("snap")
@@ -1032,8 +1205,7 @@ def cmd_index(args) -> int:
               else "no background reading was running")
         return 0
     if not args.roots:
-        print("docwhere: give the folders to index", file=sys.stderr)
-        return 2
+        raise Refused("usage", "give the folders to index")
     for root in args.roots:
         if args.rebuild:
             index.forget(root, keep_excludes=True)
@@ -1061,6 +1233,8 @@ def cmd_status(args) -> int:
     }
     times = index.read_times()
     if args.json:
+        # exists: false for a folder gone or a drive not connected, which a search passes over
+        roots = [{**r, "exists": Path(r["path"]).is_dir()} for r in roots]
         print(json.dumps({"db": str(index.path), "roots": roots, "errors": errors, "background": reading,
                           "read_times": times}, ensure_ascii=False, separators=(",", ":")))
         return 0
@@ -1184,14 +1358,14 @@ def _last_path(index: Index) -> Path:
 def _last_search(index: Index) -> dict:
     path = _last_path(index)
     if not path.exists():
-        raise LookupError("no previous search; run docwhere search first")
+        raise Refused("no_previous_search", "no previous search; run docwhere search first")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _last_hit(index: Index, n: int) -> dict:
     hits = _last_search(index)["hits"]
     if not 1 <= n <= len(hits):
-        raise LookupError(f"hit {n} does not exist (last search had {len(hits)})")
+        raise Refused("no_such_hit", f"hit {n} does not exist (last search had {len(hits)})")
     return hits[n - 1]
 
 
