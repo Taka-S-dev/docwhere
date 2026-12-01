@@ -120,3 +120,32 @@ def save(db: Path, items: list, version: str | None) -> str:
         Path(tmp).unlink(missing_ok=True)
         raise
     return version_of(path)
+
+
+def relocate(db: Path, old: Path, new: Path) -> int:
+    """Write ``new`` in place of ``old`` in the rows whose path is ``old`` or lies inside it (a
+    folder that moved); the rest of each path keeps how it was written. Returns the rows changed;
+    the file is written only when there are any. Raises as ``save`` does."""
+    data = load(db)
+    if data["version"] is None:
+        return 0
+    old_key = os.path.normcase(os.path.abspath(old))
+    prefix = old_key if old_key.endswith(os.sep) else old_key + os.sep
+    changed = 0
+    for item in data["items"]:
+        cells = item.get("cells")
+        cell = (cells or {}).get("path", "").strip()
+        if not cell or cell.lower().startswith("wiki:") or not Path(cell).is_absolute():
+            continue
+        full = os.path.abspath(cell)
+        key = os.path.normcase(full)
+        if key == old_key:
+            cells["path"] = str(new)
+        elif key.startswith(prefix):
+            cells["path"] = os.path.join(str(new), full[len(prefix):])  # the key is the path in lower case: cut by its length
+        else:
+            continue
+        changed += 1
+    if changed:
+        save(db, data["items"], data["version"])
+    return changed

@@ -21,12 +21,13 @@ import threading
 import time
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Listener
+from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 from docwhere import background, notes
-from docwhere.index import MIN_FREE_BYTES, Index, path_key, prefix_of
+from docwhere.index import MIN_FREE_BYTES, SKIP_DIRS, Index, path_key, prefix_of
 from docwhere.model import display_lines
 from docwhere.settings import load_settings, private, save_settings
 from docwhere.window import bridge_method, show_in_folder
@@ -37,6 +38,13 @@ PAGE_NAME = "manage.html"
 DEFAULT_SIZE = (1040, 800)
 START_TIMEOUT = 15.0
 MAX_UNREADABLE = 200  # unreadable files listed per folder; the count is always given
+ALL_UNREADABLE = 5000  # and listed when the whole list is asked for
+SUBFOLDERS_SHOWN = 5  # the folders right inside a folder that hold the most files, offered to leave out
+# names of folders that tools make (outputs of runs, builds): offered to be left out when a folder
+# is added. Folders starting with "." (.venv), node_modules and __pycache__ are never read anyway.
+GENERATED_FOLDERS = ("outputs", "iteration-*", "build", "dist")
+GENERATED_LOOK = 3000  # folders looked at for them when a folder is added, at most
+GENERATED_SECONDS = 2.0  # and the time that may take (a network share can be slow to list)
 SLOWEST_SHOWN = 5  # files that took longest, listed per folder
 SEARCH_LIMIT = 30  # hits opened together at most
 ROOTS_RECOUNT = 10  # seconds between counts of the index's folders while it keeps changing
@@ -210,6 +218,37 @@ def _search_script(query: dict) -> str:
     return f"window.__docwhereSearch && window.__docwhereSearch({json.dumps(query, ensure_ascii=True)})"
 
 
+def generated_folders(folder: Path) -> list[dict]:
+    """Folders under ``folder`` named as tools name what they make (GENERATED_FOLDERS), by
+    pattern: how many there are and the first one's path below ``folder``. Only folders are
+    listed, not files, and for at most GENERATED_LOOK folders or GENERATED_SECONDS."""
+    found: dict[str, dict] = {}
+    looked, deadline = 0, time.monotonic() + GENERATED_SECONDS
+    for top, dirs, _ in os.walk(folder):
+        keep = []
+        for d in dirs:
+            if d.startswith(".") or d in SKIP_DIRS:
+                continue  # never read anyway
+            pattern = next((g for g in GENERATED_FOLDERS if fnmatchcase(d.lower(), g)), None)
+            if pattern is None:
+                keep.append(d)
+                continue
+            entry = found.setdefault(pattern, {"pattern": pattern, "folders": 0, "example": os.path.relpath(os.path.join(top, d), folder)})
+            entry["folders"] += 1
+        dirs[:] = keep  # not gone into: whatever is inside one is left out with it
+        looked += 1
+        if looked >= GENERATED_LOOK or time.monotonic() > deadline:
+            break
+    return [found[g] for g in GENERATED_FOLDERS if g in found]
+
+
+def dropped_paths(event: dict) -> list[str]:
+    """The full paths of what was dropped on the window, as pywebview hands a drop event over
+    (it adds them to the files of a drop it was asked to follow)."""
+    files = ((event or {}).get("dataTransfer") or {}).get("files") or []
+    return [str(f["pywebviewFullPath"]) for f in files if isinstance(f, dict) and f.get("pywebviewFullPath")]
+
+
 class ManageApi:
     """Methods the manager script may call. Attributes are private so pywebview exposes only these.
     Each call opens its own index connection: the bridge runs every call on a thread of its own."""
@@ -234,6 +273,9 @@ class ManageApi:
         self._doc_lock = threading.Lock()
         self._doc_job: dict = {}  # the check of .doc and .ppt files started from the settings (see doc_check)
         self._doc_thread: threading.Thread | None = None
+        # folders the user chose or dropped that hold folders tools make, by key: added once the
+        # user says whether to leave those out (see add_proposed)
+        self._proposed: dict[str, tuple[Path, list[str]]] = {}
 
     def _index(self) -> Index:
         return Index(self._db)
@@ -405,7 +447,12 @@ class ManageApi:
         chosen = self._window.create_file_dialog(webview.FileDialog.FOLDER)
         if not chosen:
             return {"added": None}
-        folder = Path(chosen[0]).resolve()
+        return self._add(Path(chosen[0]))
+
+    def _add(self, chosen: Path) -> dict:
+        """Add a folder the user chose (in the dialog or by dropping it on the window). One that
+        holds folders tools make is not read yet: they are offered to be left out first."""
+        folder = chosen.resolve()
         if not folder.is_dir():
             raise NotADirectoryError(f"フォルダが見つかりません: {folder}")
         index = self._index()
@@ -413,10 +460,156 @@ class ManageApi:
             if index.db.execute("SELECT 1 FROM roots WHERE key = ?", (path_key(folder),)).fetchone():
                 index.keep(folder)  # added by hand: no longer one searched only once
                 return {"added": None, "known": str(folder)}
-            background.request(index, folder)
-            return {"added": str(folder)}
         finally:
             index.close()
+        found = generated_folders(folder)
+        if found:
+            self._proposed[path_key(folder)] = (folder, [f["pattern"] for f in found])
+            return {"added": None, "propose": found, "folder": str(folder)}
+        return self._start(folder, [])
+
+    def _start(self, folder: Path, leave_out: list[str]) -> dict:
+        index = self._index()
+        try:
+            if leave_out:
+                index.add_excludes(folder, leave_out)
+            background.request(index, folder)
+            return {"added": str(folder), **({"left_out": leave_out} if leave_out else {})}
+        finally:
+            index.close()
+
+    @bridge_method
+    def add_proposed(self, path: str, leave_out: bool) -> dict:
+        """Add a folder held back by ``_add``, leaving out the folders tools made in it or not.
+        Only a folder the user chose or dropped is taken: the page cannot name another."""
+        folder, patterns = self._proposed.pop(path_key(Path(str(path))), (None, []))
+        if folder is None:
+            raise LookupError("追加するフォルダを選び直してください")
+        return self._start(folder, patterns if leave_out else [])
+
+    def _dropped(self, paths: list[str]) -> list[dict]:
+        """Folders dropped on the window, each added as if chosen in the dialog; a file says it is not a folder."""
+        out = []
+        for raw in paths[:20]:
+            path = Path(str(raw))
+            if not path.is_dir():
+                out.append({"added": None, "not_folder": str(path)})
+                continue
+            try:
+                out.append(self._add(path))
+            except (OSError, ValueError) as e:
+                out.append({"added": None, "error": f"{path.name}: {e}"})
+        return out
+
+    @bridge_method
+    def relocate(self, path: str) -> dict:
+        """An indexed folder that moved (another drive letter, a share renamed): its new place,
+        chosen in a dialog, takes its place, keeping what it leaves out, what was read of it
+        (read again only where the files differ) and the map's rows for it."""
+        import webview
+
+        index = self._index()
+        try:
+            old = self._root(index, path)
+            if index.enclosing(path_key(old)) is not None:
+                raise ValueError("中のフォルダは場所を変えられません。外側のフォルダの場所を変えてください")
+        finally:
+            index.close()
+        chosen = self._window.create_file_dialog(webview.FileDialog.FOLDER)
+        if not chosen:
+            return {"moved": None}
+        return self._relocate(old, Path(chosen[0]))
+
+    def _relocate(self, old: Path, chosen: Path) -> dict:
+        new = chosen.resolve()
+        if not new.is_dir():
+            raise NotADirectoryError(f"フォルダが見つかりません: {new}")
+        old_key, new_key = path_key(old), path_key(new)
+        old_prefix, new_prefix = prefix_of(old_key), prefix_of(new_key)
+        if new_key == old_key:
+            raise ValueError("前と同じ場所です")
+        if new_key.startswith(old_prefix) or old_key.startswith(new_prefix):
+            raise ValueError("前の場所の中や外側のフォルダは選べません。移した先のフォルダそのものを選んでください")
+        index = self._index()
+        try:
+            if index.db.execute("SELECT 1 FROM roots WHERE key = ?", (new_key,)).fetchone():
+                raise ValueError(f"「{new.name or new}」はもうインデックスにあります")
+            old_text, new_text = prefix_of(str(old)), prefix_of(str(new))
+
+            def moved(key: str, text: str) -> tuple[str, str]:
+                # the key is the path in lower case, so the part below the folder is cut from the
+                # path by the key's length: it keeps the case it was written in
+                return new_prefix + key[len(old_prefix):], new_text + text[len(old_text):]
+
+            with index.db:
+                rows = index.db.execute("SELECT key, path FROM roots WHERE key = ? OR substr(key, 1, ?) = ?",
+                                        (old_key, len(old_prefix), old_prefix)).fetchall()
+                for r in rows:
+                    key, text = (new_key, str(new)) if r["key"] == old_key else moved(r["key"], r["path"])
+                    if index.db.execute("SELECT 1 FROM roots WHERE key = ?", (key,)).fetchone():
+                        index.db.execute("DELETE FROM roots WHERE key = ?", (r["key"],))  # one there already stays
+                    else:
+                        index.db.execute("UPDATE roots SET key = ?, path = ? WHERE key = ?", (key, text, r["key"]))
+                files = index.db.execute("SELECT id, key, path FROM files WHERE substr(key, 1, ?) = ?",
+                                         (len(old_prefix), old_prefix)).fetchall()
+                there = {r["key"] for r in index.db.execute("SELECT key FROM files WHERE substr(key, 1, ?) = ?",
+                                                             (len(new_prefix), new_prefix))}
+                keep, drop = [], []
+                for r in files:
+                    key, text = moved(r["key"], r["path"])
+                    if key in there:
+                        drop.append(r["id"])
+                    else:
+                        keep.append((key, text, r["id"]))
+                index.db.executemany("UPDATE files SET key = ?, path = ? WHERE id = ?", keep)
+                index._delete_files(drop)  # files the new place had in the index already (an outer folder's)
+                index.db.execute("DELETE FROM queue WHERE key = ? OR substr(key, 1, ?) = ?", (old_key, len(old_prefix), old_prefix))
+            background.request(index, new)  # what differs from what was read is read again
+        finally:
+            index.close()
+        out = {"moved": str(new), "from": str(old), "files": len(keep), "map_rows": 0, "map_error": None}
+        try:
+            out["map_rows"] = notes.relocate(self._db, old, new)
+        except notes.Changed:
+            out["map_error"] = "地図のファイルが変更されている途中だったため、地図の行は書き換えていません"
+        except PermissionError:
+            out["map_error"] = "地図のファイルを Excel などで開いているため、地図の行は書き換えていません"
+        return out
+
+    @bridge_method
+    def subfolders(self, path: str) -> dict:
+        """What an indexed folder's files are made of: the folders right inside it that hold the
+        most of them, and folders that tools make (GENERATED_FOLDERS) at any depth, each with
+        the pattern that leaves it out."""
+        index = self._index()
+        try:
+            root = self._root(index, path)
+            prefix = prefix_of(str(root))
+            rows = index.db.execute("SELECT path FROM files WHERE substr(key, 1, ?) = ?",
+                                    (len(prefix_of(path_key(root))), prefix_of(path_key(root)))).fetchall()
+        finally:
+            index.close()
+        inside: dict[str, list] = {}
+        made: dict[str, list] = {}
+        for r in rows:
+            parts = r["path"][len(prefix):].split(os.sep)[:-1]  # the folders the file lies in, below the root
+            if not parts:
+                continue
+            top = inside.setdefault(parts[0].lower(), [parts[0], 0])
+            top[1] += 1
+            for name in parts:
+                pattern = next((g for g in GENERATED_FOLDERS if fnmatchcase(name.lower(), g)), None)
+                if pattern:
+                    made.setdefault(pattern, [pattern, 0])[1] += 1
+                    break
+        # a folder tools made is listed with those, not twice
+        plain = [x for x in inside.values() if not any(fnmatchcase(x[0].lower(), g) for g in GENERATED_FOLDERS)]
+        largest = sorted(plain, key=lambda x: (-x[1], x[0].lower()))[:SUBFOLDERS_SHOWN]
+        return {
+            "files": len(rows),
+            "largest": [{"name": n, "files": c, "pattern": n} for n, c in largest],
+            "generated": [{"pattern": n, "files": c} for n, c in sorted(made.values(), key=lambda x: (-x[1], x[0]))],
+        }
 
     @bridge_method
     def add_exclude(self, path: str, pattern: str) -> dict:
@@ -469,14 +662,17 @@ class ManageApi:
             index.close()
 
     @bridge_method
-    def unreadable(self, path: str) -> dict:
+    def unreadable(self, path: str, everything: bool = False) -> dict:
+        """The files of a folder that could not be read, or only partly: the first
+        MAX_UNREADABLE of each, or (``everything``) up to ALL_UNREADABLE."""
+        shown = ALL_UNREADABLE if everything else MAX_UNREADABLE
         index = self._index()
         try:
             root = self._root(index, path)
             errors = index.errors([root])
             partly = index.partly_read([root])
-            return {"count": len(errors), "files": [{"path": p, "error": e} for p, e in errors[:MAX_UNREADABLE]],
-                    "partly": [{"path": p, "note": n} for p, n in partly[:MAX_UNREADABLE]], "partly_count": len(partly)}
+            return {"count": len(errors), "files": [{"path": p, "error": e} for p, e in errors[:shown]],
+                    "partly": [{"path": p, "note": n} for p, n in partly[:shown]], "partly_count": len(partly)}
         finally:
             index.close()
 
@@ -1666,6 +1862,28 @@ def run(db: Path, tab: str = "folders", query: dict | None = None) -> None:
         except Exception:  # noqa: BLE001  (the .NET side's errors: the window works without it)
             log.exception("restoring the index window's zoom failed")
 
+    def dropped(event) -> None:
+        # pywebview runs this on a thread of its own: a drop is added as a folder chosen in the dialog
+        if not api._trusted:
+            return
+        try:
+            out = api._dropped(dropped_paths(event))
+        except Exception:  # noqa: BLE001 - logged; the page shows nothing for a drop that failed here
+            log.exception("adding dropped folders failed")
+            return
+        if out:
+            win.evaluate_js(f"window.__docwhereDropped && window.__docwhereDropped({json.dumps(out, ensure_ascii=False)})")
+
+    def follow_drops() -> None:
+        # only pywebview's own DOM events carry the dropped files' full paths; without them
+        # (an older pywebview) the page still takes the drop and says to use フォルダを追加
+        try:
+            from webview.dom import DOMEventHandler
+
+            win.dom.document.events.drop += DOMEventHandler(dropped, prevent_default=True)
+        except Exception:  # noqa: BLE001
+            log.warning("dropping folders on the window is not available here", exc_info=True)
+
     def inject() -> None:
         url = urlparse(win.get_current_url() or "")
         shown = Path(url2pathname(url.path)).resolve() if url.scheme == "file" else None
@@ -1675,6 +1893,8 @@ def run(db: Path, tab: str = "folders", query: dict | None = None) -> None:
             if asked:
                 win.evaluate_js(_search_script(asked.pop()))
             zoom_as_left()
+            if hasattr(win, "dom"):
+                follow_drops()
 
     def remember() -> None:
         try:
@@ -2017,7 +2237,7 @@ button { font: inherit; }
 /* the map: a sheet whose cells are typed into in place */
 .map-wrap { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; overflow-x: auto; }
 .map { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: fixed; }
-.map .c-path { width: 38%; } .map .c-section { width: 15%; } .map .c-kind { width: 12%; } .map .c-ops { width: 156px; }
+.map .c-path { width: 38%; } .map .c-section { width: 15%; } .map .c-kind { width: 12%; } .map .c-ops { width: 176px; }
 .map th { padding: 8px 12px; text-align: left; font-size: 12px; font-weight: 700; color: var(--muted);
   border-bottom: 1px solid var(--rule); }
 .map td { padding: 4px 6px; vertical-align: top; }
@@ -2423,7 +2643,7 @@ mark { color: inherit; background: var(--marker-soft); border-radius: 2px; }
   border-radius: 8px; }
 .folders:empty { display: none; }
 .folder + .folder { border-top: 1px solid var(--rule); }
-.row { display: grid; grid-template-columns: 32px minmax(0, 1fr) 132px 96px; align-items: center; gap: 2px 12px;
+.row { display: grid; grid-template-columns: 32px minmax(0, 1fr) minmax(132px, max-content) minmax(96px, max-content); align-items: center; gap: 2px 12px;
   padding: 10px 16px 10px 6px; cursor: pointer; }
 .folder.child .row { padding-left: calc(var(--depth, 1) * 28px + 4px); }
 .row:hover { background: color-mix(in srgb, var(--bg) 55%, transparent); }
@@ -2460,6 +2680,15 @@ mark { color: inherit; background: var(--marker-soft); border-radius: 2px; }
 .facts .kids::after { content: " ▸"; }
 .facts .kids[aria-expanded="true"]::after { content: " ▾"; }
 .details h3 { margin: 0 0 6px; font-size: 13px; color: var(--muted); font-weight: 700; }
+.details .gone h3 { color: var(--warn); }
+.details .gone .none { margin-bottom: 8px; }
+.subs { max-width: 560px; margin: 0; padding: 0; list-style: none; }
+.subs li { display: flex; align-items: center; gap: 12px; min-height: 30px; border-top: 1px solid var(--rule); font-size: 13px; }
+.subs .sub-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subs small { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.errors li > button + span, .errors li > button:only-child { font-size: 12px; }
+/* a folder dragged over the window: the folders tab says it can be let go of there */
+.dropping #panel-folders .folders, .dropping #panel-folders .empty { outline: 2px dashed var(--blue); outline-offset: 4px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; }
 .chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 10px; background: var(--bg);
   border: 1px solid var(--rule); border-radius: 999px; font-size: 13px; }
@@ -2885,6 +3114,13 @@ MANAGE_JS = r"""(() => {
   const expanded = new Set();
   const loaded = new Map();  // folder key -> unreadable list, loaded when the row is opened
   const costs = new Map();   // folder key -> where its reading time went, loaded when the row is opened
+  const subs = new Map();    // folder key -> its largest folders and the folders tools made in it, loaded when opened
+  const loadSubs = (root, parts) => api.subfolders(root.path).then((r) => {
+    subs.set(keyOf(root.path), { ...r, at: root.files });
+    parts.sig = "";
+    fillRow(parts.root, parts);
+  }).catch(() => {});  // the details show without them
+  const gone = new Set();    // folders seen missing: read again by themselves once they are back
   const loadCost = (root, parts) => api.times(root.path).then((t) => {
     costs.set(keyOf(root.path), t);
     parts.sig = "";
@@ -2982,9 +3218,9 @@ MANAGE_JS = r"""(() => {
   const recheckAll = () => { if (data) data.roots.filter((r) => r.exists && !r.parent).forEach((r) => queueCheck(r.path)); };
 
   // ---- actions
-  const update = (paths) => api.update(paths).then(() => {
+  const update = (paths, said) => api.update(paths).then(() => {
     paths.forEach((p) => { checks.delete(keyOf(p)); requested.set(keyOf(p), { name: base(p), at: Date.now(), seen: false }); });
-    toast(paths.length === 1 ? `「${base(paths[0])}」を更新します` : `${paths.length} つのフォルダを更新します`);
+    toast(said || (paths.length === 1 ? `「${base(paths[0])}」を更新します` : `${paths.length} つのフォルダを更新します`));
     refresh();
   }).catch(failed("更新を始められませんでした"));
 
@@ -2993,10 +3229,55 @@ MANAGE_JS = r"""(() => {
     refresh();
   }).catch(failed("中止できませんでした"));
 
-  const addFolder = () => api.add_folder().then((r) => {
-    if (r.known) toast(`「${base(r.known)}」はもうインデックスにあります`);
-    else if (r.added) { toast(`「${base(r.added)}」を追加しました。更新が終わる前でも、読み込めた分から検索できます`); refresh(); }
-  }).catch(failed("フォルダを追加できませんでした"));
+  // what adding a folder came to: added, there already, or holding folders tools made, which are
+  // offered to be left out before anything is read
+  const added = async (r) => {
+    if (r.known) { toast(`「${base(r.known)}」はもうインデックスにあります`); return; }
+    if (r.not_folder) { toast(`「${base(r.not_folder)}」はフォルダではありません。フォルダをドロップしてください`, null, true); return; }
+    if (r.error) { toast(`フォルダを追加できませんでした: ${r.error}`, null, true); return; }
+    if (r.propose) {
+      const lines = r.propose.map((f) => `・${f.pattern}（${f.folders} か所。例: ${f.example}）`).join("\n");
+      const choice = await chooseAction("自動で作られたらしいフォルダを除外しますか？",
+        `「${base(r.folder)}」の中に、ツールが作るような名前のフォルダがあります。\n${lines}\n`
+          + "除外すると、その中のファイルは検索に出ません。除外はあとで「除外するもの」から外せます。",
+        "除外して追加", "そのまま追加");
+      if (choice === "cancel") return;
+      try { r = await api.add_proposed(r.folder, choice === "ok"); } catch (e) { failed("フォルダを追加できませんでした")(e); return; }
+    }
+    if (!r.added) return;
+    const out = r.left_out && r.left_out.length ? `（${r.left_out.join("、")} を除外）` : "";
+    toast(`「${base(r.added)}」を追加しました${out}。更新が終わる前でも、読み込めた分から検索できます`);
+    refresh();
+  };
+  const addFolder = () => api.add_folder().then(added).catch(failed("フォルダを追加できませんでした"));
+  // folders dropped on the window: the window hands their paths over (see manage.run)
+  window.__docwhereDropped = async (results) => {
+    if (tab !== "folders") showTab("folders");
+    for (const r of results) await added(r);
+  };
+  const dragging = (e) => Boolean(e.dataTransfer && [...e.dataTransfer.types].includes("Files"));
+  document.addEventListener("dragover", (e) => {
+    if (!dragging(e)) return;
+    e.preventDefault();  // a file let go of here is not opened in place of the page
+    e.dataTransfer.dropEffect = "copy";
+    $("#app").classList.add("dropping");
+  });
+  document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("#app").classList.remove("dropping"); });
+  document.addEventListener("drop", (e) => {
+    $("#app").classList.remove("dropping");
+    if (dragging(e)) e.preventDefault();
+  });
+  // a folder that moved: the new place takes its place, with its exclusions and the map's rows
+  const relocate = (root) => api.relocate(root.path).then((r) => {
+    if (!r.moved) return;
+    expanded.delete(keyOf(root.path));
+    gone.delete(keyOf(root.path));
+    const rows = r.map_rows ? `地図の ${r.map_rows} 行も書き換えました。` : "";
+    toast(`「${label(root)}」の場所を ${r.moved} に変えました。除外はそのまま引き継ぎ、変わったファイルだけ読み込み直します。${rows}`
+      + (r.map_error ? r.map_error : ""), null, Boolean(r.map_error));
+    if (map.loaded && !mapDirty()) loadMap(false);
+    refresh();
+  }).catch(failed("場所を変えられませんでした"));
 
   const addExclude = (root, input) => {
     const pattern = input.value.trim();
@@ -3123,6 +3404,32 @@ MANAGE_JS = r"""(() => {
       text: `${base(p)} を読み込み中（${duration(s)}）${s >= 60 ? "。3 分を超えたファイルは読み飛ばし、読めないファイルとして記録します" : ""}` })));
   };
 
+  const moreUnreadable = (root, parts, n) => h("button", { type: "button", text: `ほか ${fmt(n)} 件も表示`,
+    onclick: () => api.unreadable(root.path, true).then((r) => { loaded.set(keyOf(root.path), r); parts.sig = ""; fillRow(parts.root, parts); })
+      .catch(failed("読めないファイルを表示できませんでした")) });
+  const leaveOut = (root, pattern) => {
+    const input = h("input");
+    input.value = pattern;
+    addExclude(root, input);
+  };
+  // the folders that make up most of a folder, and the ones tools made, each left out at a click
+  const subsSection = (root) => {
+    const s = subs.get(keyOf(root.path));
+    if (!s || !root.exists) return null;
+    const set = new Set(root.excludes.map((x) => x.pattern.toLowerCase()));
+    const row = (name, files, pattern, why) => h("li", {},
+      h("span", { class: "sub-name", text: name, title: why }),
+      h("small", { text: `${fmt(files)} 件（${share(files, s.files)}%）` }),
+      set.has(pattern.toLowerCase()) ? h("small", { text: "除外しています" })
+        : h("button", { type: "button", class: "btn quiet", text: "除外", "aria-label": `「${name}」を除外`,
+          title: `${why}。除外すると、次の更新を待たずに検索から外れます`, onclick: () => leaveOut(root, pattern) }));
+    const largest = s.largest.filter((f) => f.files > 1);
+    if (!largest.length && !s.generated.length) return null;
+    return h("section", {}, h("h3", { text: "ファイルの多いフォルダ" }),
+      h("ul", { class: "subs" },
+        s.generated.map((g) => row(`${g.pattern}（自動で作られたらしいフォルダ）`, g.files, g.pattern, `この名前のフォルダを、どの深さでも除外します`)),
+        largest.map((f) => row(f.name, f.files, f.pattern, `「${f.name}」という名前のフォルダを、どの深さでも除外します`))));
+  };
   const detailsOf = (root, parts) => {
     const key = keyOf(root.path);
     const box = parts.details;
@@ -3143,7 +3450,7 @@ MANAGE_JS = r"""(() => {
       : h("ul", { class: "errors" }, errors.files.map((f) => h("li", {},
           h("button", { type: "button", text: base(f.path), title: `${f.path}\nエクスプローラーで表示`, onclick: () => reveal(f.path) }),
           h("span", { text: f.error }))),
-          errors.count > errors.files.length ? h("li", {}, h("span", { text: `ほか ${fmt(errors.count - errors.files.length)} 件（docwhere status --errors）` })) : null);
+          errors.count > errors.files.length ? h("li", {}, moreUnreadable(root, parts, errors.count - errors.files.length)) : null);
     const cost = costs.get(key);
     let costSection = null;
     const slow = cost ? cost.slowest.filter((f) => f.seconds >= 1) : [];  // a list of 0.1 s files tells nothing
@@ -3165,22 +3472,34 @@ MANAGE_JS = r"""(() => {
       costSection = h("section", {}, h("h3", { text: "読み込みにかかった時間" }),
         h("p", { class: "none", text: "まだ記録がありません。次に更新したファイルから記録されます（全体を測るには「作り直す」）。" }));
     }
+    // not reachable: why, what happens when it is back, and the two ways on
+    const missing = root.exists ? null : h("section", { class: "gone" }, h("h3", { text: "フォルダが見つかりません" }),
+      h("p", { class: "none", text: "ドライブや共有フォルダがつながっていないか、フォルダが移されたか消されました。"
+        + "つながったら自動で読み込み直します。" }),
+      h("div", { class: "ops" },
+        root.parent ? null : h("button", { type: "button", class: "btn primary", text: "場所が変わった…",
+          title: "新しい場所を選ぶと、除外と地図の行を引き継ぎ、変わったファイルだけ読み込み直します", onclick: () => relocate(root) }),
+        h("button", { type: "button", class: "btn danger", text: "インデックスから外す", onclick: () => forget(root) })));
     put(box,
+      missing,
       h("section", {}, h("h3", { text: "除外するもの" }),
         chips.length ? h("ul", { class: "chips" }, chips) : h("p", { class: "none", text: "除外しているものはありません" }),
-        h("div", { class: "add-row" }, input, h("button", { type: "button", class: "btn", text: "追加", onclick: () => addExclude(root, input) })),
+        // what to leave out is set on a folder that can be reached: it is checked against it
+        root.exists ? h("div", { class: "add-row" }, input, h("button", { type: "button", class: "btn", text: "追加", onclick: () => addExclude(root, input) })) : null,
         h("p", { class: "hint", text: "名前はどの深さのフォルダやファイルにも当たります。/ を含めると、このフォルダからのパスになります。大文字小文字は区別しません。" })),
       h("section", {}, h("h3", { text: `読めないファイル${root.errors ? `（${fmt(root.errors)} 件）` : ""}` }), errorList),
       // read, but with pages no search reaches: scanned pages in a PDF that has text elsewhere
+      subsSection(root),
       root.partly ? h("section", {}, h("h3", { text: `一部のページを探せないファイル（${fmt(root.partly)} 件）` }),
         !errors ? h("p", { class: "none", text: "取得しています…" })
         : h("ul", { class: "errors" }, errors.partly.map((f) => h("li", {},
             h("button", { type: "button", text: base(f.path), title: `${f.path}\nエクスプローラーで表示`, onclick: () => reveal(f.path) }),
             h("span", { text: f.note }))),
-            errors.partly_count > errors.partly.length ? h("li", {}, h("span", { text: `ほか ${fmt(errors.partly_count - errors.partly.length)} 件` })) : null)) : null,
+            errors.partly_count > errors.partly.length ? h("li", {}, moreUnreadable(root, parts, errors.partly_count - errors.partly.length)) : null)) : null,
       costSection,
       h("section", {}, h("h3", { text: "場所" }), h("p", { class: "place", text: root.path })),
-      h("section", {}, h("h3", { text: "操作" }), h("div", { class: "ops" },
+      // a folder not reachable has its own two ways on, above: the rest would all be off
+      missing ? null : h("section", {}, h("h3", { text: "操作" }), h("div", { class: "ops" },
         h("button", { type: "button", class: "btn", text: "今すぐ更新", disabled: Boolean(statusOf(root).busy) || !root.exists,
           onclick: () => update([root.path]) }),
         // a folder not reachable now (a drive or share not connected): rebuilding it would forget
@@ -3209,6 +3528,7 @@ MANAGE_JS = r"""(() => {
           .catch(failed("読めないファイルを表示できませんでした"));
       }
       if (!costs.has(key)) loadCost(root, parts);
+      if (!subs.has(key) && root.exists) loadSubs(root, parts);
     }
   };
 
@@ -3239,7 +3559,7 @@ MANAGE_JS = r"""(() => {
         parts.pillCell, h("div", { class: "actions" }, parts.action), parts.bar);
       parts.el = h("li", { class: "folder" }, parts.row, parts.details);
       parts.row.addEventListener("click", (e) => { if (!e.target.closest(".actions")) toggle(parts.root, parts); });
-      parts.action.addEventListener("click", (e) => { e.stopPropagation(); update([parts.root.path]); });
+      parts.action.addEventListener("click", (e) => { e.stopPropagation(); parts.act(); });
       rows.set(key, parts);
     }
     parts.root = root;
@@ -3269,9 +3589,10 @@ MANAGE_JS = r"""(() => {
       root.partly ? h("span", { class: "bad", text: `一部読めない ${fmt(root.partly)} 件`,
         title: "文字のない（スキャンした）ページがあり、そのページは検索で見つかりません" }) : null,
       h("span", { text: root.synced_at ? `最終更新 ${ago(root.synced_at, data.now)}` : "まだ読み込んでいません" }),
+      root.exists ? null : h("span", { class: "bad", text: "つながったら自動で読み込み直します" }),
       root.excludes.length ? h("span", { text: `除外 ${root.excludes.length} 件` }) : null,
       root.once_until ? h("span", { class: "once" }, h("span", { text: `一時: ${clock(root.once_until)} にインデックスから外れます`,
-          title: "一度だけ探すつもりで読んだフォルダです（search --once）。この時刻を過ぎると外れます。元のファイルはそのままです" }),
+          title: "AI が一度だけ探すために読み込んだフォルダです。この時刻を過ぎると外れます。元のファイルはそのままです" }),
         h("button", { type: "button", class: "map-link", text: "残す", title: "インデックスに残し、外れないようにします",
           onclick: (e) => { e.stopPropagation(); api.keep(root.path).then(() => { toast("インデックスに残します"); refresh(); }).catch(failed("残せませんでした")); } })) : null,
       kids.length && !match ? parts.kids : null,
@@ -3292,10 +3613,13 @@ MANAGE_JS = r"""(() => {
     parts.bar.hidden = !(reading || requested.has(keyOf(root.path)));  // not while waiting behind another folder
     parts.bar.classList.toggle("scanning", !reading || !reader.total);
     parts.barFill.style.width = reading && reader.total ? `${Math.min(100, (reader.done / reader.total) * 100)}%` : "";
-    parts.action.textContent = "更新";
-    parts.action.hidden = !status.changes;
-    parts.action.className = "btn primary";
-    parts.action.setAttribute("aria-label", `「${root.name}」を更新`);
+    // a folder that cannot be reached offers its new place; one with changes, to be read
+    const moved = !root.exists && !root.parent;
+    setText(parts.action, moved ? "場所が変わった…" : "更新");
+    parts.action.hidden = !status.changes && !moved;
+    parts.action.className = moved ? "btn" : "btn primary";
+    parts.action.setAttribute("aria-label", moved ? `「${root.name}」の新しい場所を選ぶ` : `「${root.name}」を更新`);
+    parts.act = moved ? () => relocate(parts.root) : () => update([parts.root.path]);
     // the details only when what they show changed: rebuilding them every second would reset
     // the scroll of the unreadable list and the caret in the pattern field
     if (!expanded.has(keyOf(root.path))) return;
@@ -3306,8 +3630,10 @@ MANAGE_JS = r"""(() => {
         .catch(failed("読めないファイルを表示できませんでした"));
     }
     // what the buttons there say too: 今すぐ更新 is off while the folder is being read or cannot be reached
+    const sub = subs.get(keyOf(root.path));
+    if (sub && sub.at !== root.files && !status.busy && root.exists) { subs.delete(keyOf(root.path)); loadSubs(root, parts); }
     const sig = JSON.stringify([root.excludes, root.errors, root.partly, Boolean(loaded.get(keyOf(root.path))), costs.get(keyOf(root.path)) || null,
-      Boolean(status.busy), root.exists]);
+      Boolean(status.busy), root.exists, sub || null]);
     if (sig !== parts.sig) { parts.sig = sig; detailsOf(root, parts); }
   };
 
@@ -5224,6 +5550,14 @@ MANAGE_JS = r"""(() => {
       const next = await api.overview();
       const before = data;
       data = next;
+      // a folder back after it could not be reached (a drive or share connected again): read again
+      const back = [];
+      for (const root of next.roots) {
+        const k = keyOf(root.path);
+        if (!root.exists) gone.add(k);
+        else if (gone.delete(k) && !root.parent) back.push(root.path);
+      }
+      if (back.length) update(back, back.length === 1 ? `「${base(back[0])}」がつながったので、読み込み直します` : `${back.length} つのフォルダがつながったので、読み込み直します`);
       if (!before) recheckAll();
       // a folder the reader just finished (or a reader that just ended): look at it again
       const current = next.reader && next.reader.current;
