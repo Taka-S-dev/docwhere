@@ -139,8 +139,11 @@ def test_the_search_tab_offers_the_folder_and_the_path_of_a_hit():
     menu = manage.MANAGE_JS.split('menuButton("ほかの操作", [', 1)[1].split("]),", 1)[0]
     assert '["フォルダを開く", () => reveal(hit.path)]' in menu and '["パスをコピー", () => copyPath(hit.path)' in menu
     assert all(label in menu for label in ("出典をコピー", "リストに入れる", "このファイルの中だけを探す"))
-    ops = manage.MANAGE_JS.split('h("div", { class: "pv-ops" },', 1)[1].split("menuButton(", 1)[0]
+    ops = manage.MANAGE_JS.split("const hitOps = (hit, inPane) => [", 1)[1].split("menuButton(", 1)[0]
     assert 'text: "読み取り画面"' in ops and 'text: "ファイルを開く"' in ops
+    # the same buttons in the pane and on the chosen row (where the pane is under the list)
+    assert 'h("div", { class: "pv-ops" }, ...hitOps(hit, true)' in manage.MANAGE_JS
+    assert 'hitOps(results.hits[line.i], false)' in manage.MANAGE_JS
 
 
 def test_update_rebuild_and_forget(api, folder, tmp_path):
