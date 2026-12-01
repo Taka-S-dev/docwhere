@@ -180,3 +180,71 @@ def test_the_pdf_try_says_a_search_finding_a_pdf_is_needed(api):
     api._results = (["x"], [{"path": r"C:\資料\メモ.md", "anchor": {}}])
     with pytest.raises(ValueError, match="1 件目で試せます"):
         api.try_pdf(r"C:\x.exe", "{file}", 1)
+
+
+# ---- the map tab
+
+
+def test_a_map_that_could_not_be_loaded_says_so_and_takes_no_edits():
+    assert 'id="map-failed"' in BODY and "地図を読み込めませんでした" in BODY and 'data-act="map-retry"' in BODY
+    assert BODY.count('data-act="map-add" disabled>') == 2  # off until the map is loaded
+    load = _between(JS, "const loadMap = (force) => {", "const unsavedRows")
+    assert "else mapFailed(e);" in load and "mapReady();" in load
+    assert "if (!map.loaded) return;" in _between(JS, "const addMapRow = () => {", "};")
+    assert 'what === "map-retry") loadMap(true);' in JS
+
+
+def test_coming_back_to_the_window_does_not_rebuild_an_unchanged_map():
+    load = _between(JS, "const loadMap = (force) => {", "const unsavedRows")
+    assert "data.version === map.version && statusesOf(data.items) === statusesOf(map.items)) return;" in load
+
+
+def test_throwing_map_edits_away_asks_and_counts_the_rows():
+    revert = _between(JS, "const revertMap = () => {", "const saveMap")
+    assert "`保存していない ${n} 行の変更を捨てます。`" in revert and "confirmAction(" in revert
+    assert 'what === "map-revert") revertMap();' in JS
+
+
+def test_a_map_changed_elsewhere_offers_to_overwrite_or_read_the_file():
+    save = _between(JS, "const saveMap = (overwrite = false) => {", "const addMapRow")
+    assert '"自分の変更で上書き", "ファイルの内容を読む"' in save
+    assert 'if (r === "ok") saveMap(true);' in save and 'else if (r === "alt") loadMap(true)' in save
+    assert 'id="confirm-alt"' in BODY
+
+
+def test_overwrite_saves_over_a_map_changed_elsewhere(api, db):
+    notes.save(db, [{"cells": {"path": "C:\資料", "kind": "古い"}}], None)
+    shown = api.notes()["version"]
+    path = notes.notes_path(db)
+    path.write_text(path.read_text(encoding="utf-8-sig") + "D:\別,,,\r\n", encoding="utf-8-sig")  # Excel meanwhile
+    with pytest.raises(RuntimeError, match="ほかで変更"):
+        api.save_notes([{"cells": {"path": "C:\資料", "kind": "新しい"}}], shown)
+    out = api.save_notes([{"cells": {"path": "C:\資料", "kind": "新しい"}}], shown, True)
+    assert [it["cells"]["kind"] for it in out["items"]] == ["新しい"]
+
+
+def test_the_map_says_what_it_is_for():
+    head = _between(BODY, "<h1>資料の地図</h1>", "</header>")
+    assert "AI が探す場所を選ぶ手がかり" in head
+
+
+def test_a_map_row_picks_a_folder_or_a_file_and_can_be_moved_and_copied():
+    row = _between(JS, "const mapRow = (it) => {", "const renderMap")
+    assert 'text: "参照…"' in row and 'text: "…"' not in row
+    pick = _between(JS, "const pickFor = () =>", ";\n")
+    assert 'api.pick(r === "ok" ? "folder" : "file")' in pick
+    assert "moveRow(it, -1, tr)" in row and "moveRow(it, 1, tr)" in row and "copyRow(it)" in row
+    assert 'e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")' in row
+    assert "Alt+↑ Alt+↓" in BODY  # said under the map
+
+
+def test_pick_answers_a_file_as_well_as_a_folder(api, tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(FileDialog=SimpleNamespace(FOLDER="folder", OPEN="open")))
+    file = tmp_path / "献立.pdf"
+    file.write_bytes(b"%PDF")
+    asked = []
+    api._window = SimpleNamespace(create_file_dialog=lambda kind, **k: asked.append(kind) or [str(file)])
+    assert api.pick("file") == str(file.resolve()) and asked == ["open"]

@@ -1545,7 +1545,11 @@ class ManageApi:
             index.close()
 
     @bridge_method
-    def save_notes(self, items: list, version: str | None) -> dict:
+    def save_notes(self, items: list, version: str | None, overwrite: bool = False) -> dict:
+        """Write the map as the page has it, if the file is still as it was loaded; with
+        ``overwrite`` (the user chose to keep their edits over a change made elsewhere) in any case."""
+        if overwrite:
+            version = notes.version_of(notes.notes_path(self._db))
         try:
             notes.save(self._db, items, version)
         except notes.Changed:
@@ -1795,13 +1799,20 @@ BODY = """<div class="wrap" id="app">
   <div class="head-text">
     <h1>資料の地図</h1>
     <p class="summary" id="map-summary">読み込んでいます…</p>
+    <p class="aside">どのフォルダに何の資料があるかを書いた表（notes.csv）です。AI が探す場所を選ぶ手がかりにし、検索タブでは種類で範囲を選べます。</p>
     <p class="aside">任意です。書かなくても、フォルダのタブにあるフォルダはすべて検索できます。</p>
   </div>
   <div class="head-actions">
     <button type="button" class="btn" data-act="map-excel">Excel で開く</button>
-    <button type="button" class="btn primary" data-act="map-add">行を追加</button>
+    <button type="button" class="btn primary" data-act="map-add" disabled>行を追加</button>
   </div>
 </header>
+<div class="no-match map-failed" id="map-failed" role="alert" hidden>
+  <p class="empty-title">地図を読み込めませんでした</p>
+  <p id="map-failed-text"></p>
+  <button type="button" class="btn primary" data-act="map-retry">再試行</button>
+</div>
+<p class="sr" id="map-live" aria-live="polite"></p>
 <div class="filter" id="map-filter-box" hidden>
   <input type="search" id="map-filter" placeholder="地図を絞り込む（場所・種類・メモ。/ で移動）" autocomplete="off" spellcheck="false"
     aria-label="地図を絞り込む" aria-controls="map-rows">
@@ -1818,9 +1829,9 @@ BODY = """<div class="wrap" id="app">
 <div class="empty" id="map-empty" hidden>
   <p class="empty-title">地図はまだありません</p>
   <p>どの種類の資料がどのフォルダにあるかを書いておくと、検索するフォルダを選ぶのに使われます。AI に「地図作って」と頼むと下書きを作ります。</p>
-  <button type="button" class="btn primary" data-act="map-add">行を追加</button>
+  <button type="button" class="btn primary" data-act="map-add" disabled>行を追加</button>
 </div>
-<p class="hint map-hint" id="map-hint" hidden>場所はフォルダかファイルの絶対パス、または wiki:名前。ファイルの行には見出しやページ（3.2、p.12、slide 4、Sheet!D5）を書けます。# で始まる行はメモとして残ります。</p>
+<p class="hint map-hint" id="map-hint" hidden>場所はフォルダかファイルの絶対パス、または wiki:名前。ファイルの行には見出しやページ（3.2、p.12、slide 4、Sheet!D5）を書けます。# で始まる行はメモとして残ります。行の中で Alt+↑ Alt+↓ を押すと、行を上下に動かせます。</p>
 <datalist id="map-paths"></datalist><datalist id="map-kinds"></datalist>
 <div class="unsaved" id="map-unsaved" role="status" hidden>
   <span>保存していない変更があります</span>
@@ -1930,7 +1941,7 @@ BODY = """<div class="wrap" id="app">
 </div>
 <dialog id="confirm"><form method="dialog" class="confirm">
   <h2 id="confirm-title"></h2><p id="confirm-text"></p>
-  <div class="buttons"><button value="cancel" class="btn">やめる</button><button value="ok" class="btn" id="confirm-ok"></button></div>
+  <div class="buttons"><button value="cancel" class="btn">やめる</button><button value="alt" class="btn" id="confirm-alt" hidden></button><button value="ok" class="btn" id="confirm-ok"></button></div>
 </form></dialog>
 <dialog id="settings" aria-labelledby="settings-title"><form method="dialog" class="confirm settings">
   <h2 id="settings-title">設定</h2>
@@ -2006,7 +2017,7 @@ button { font: inherit; }
 /* the map: a sheet whose cells are typed into in place */
 .map-wrap { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; overflow-x: auto; }
 .map { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: fixed; }
-.map .c-path { width: 38%; } .map .c-section { width: 15%; } .map .c-kind { width: 12%; } .map .c-ops { width: 84px; }
+.map .c-path { width: 38%; } .map .c-section { width: 15%; } .map .c-kind { width: 12%; } .map .c-ops { width: 156px; }
 .map th { padding: 8px 12px; text-align: left; font-size: 12px; font-weight: 700; color: var(--muted);
   border-bottom: 1px solid var(--rule); }
 .map td { padding: 4px 6px; vertical-align: top; }
@@ -2034,6 +2045,10 @@ button { font: inherit; }
 .icon:hover { background: var(--bg); color: var(--ink); }
 .icon.danger:hover { color: var(--warn); }
 .map-hint { margin: 10px 2px 0; }
+.map .ops .icon.move { width: 24px; }
+.map .pick { flex: none; align-self: center; padding: 2px 8px; font-size: 12px; }
+.map-failed { margin: 0 0 12px; }
+.map-failed p { margin: 0 0 8px; }
 .unsaved { position: sticky; bottom: 16px; z-index: 5; display: flex; align-items: center; gap: 10px; margin-top: 16px;
   padding: 10px 12px 10px 18px; background: var(--surface); border-left: 6px solid var(--marker-line);
   border-radius: 0 8px 8px 0; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
@@ -2746,17 +2761,22 @@ MANAGE_JS = r"""(() => {
 
   // ---- confirmation
   const dialog = $("#confirm");
-  const confirmAction = (title, text, okLabel, danger) => new Promise((resolve) => {
+  // a question with two ways on besides やめる: answers "ok", "alt" or "cancel"
+  const chooseAction = (title, text, okLabel, altLabel, danger) => new Promise((resolve) => {
     $("#confirm-title").textContent = title;
     $("#confirm-text").textContent = text;
     const ok = $("#confirm-ok");
     ok.textContent = okLabel;
     ok.className = danger ? "btn danger" : "btn primary";
+    const alt = $("#confirm-alt");
+    alt.hidden = !altLabel;
+    alt.textContent = altLabel || "";
     dialog.returnValue = "cancel";
-    dialog.onclose = () => resolve(dialog.returnValue === "ok");
+    dialog.onclose = () => resolve(dialog.returnValue || "cancel");
     dialog.showModal();
     $("button[value=cancel]", dialog).focus();
   });
+  const confirmAction = (title, text, okLabel, danger) => chooseAction(title, text, okLabel, null, danger).then((r) => r === "ok");
 
   // ---- settings: the reading window's, filled through .value / .checked only
   const settingsBox = $("#settings");
@@ -3427,17 +3447,64 @@ MANAGE_JS = r"""(() => {
       updateDirty();
     } });
   };
+  // the control of a row that had the keyboard, found again in the row made anew
+  const rowControls = (tr) => [...tr.querySelectorAll("input:not([hidden]), button:not([hidden])")];
+  const refocus = (it, at) => {
+    const tr = $(`#map-rows tr[data-id="${it.id}"]`);
+    if (!tr) return;
+    const all = rowControls(tr);
+    (all[Math.min(Math.max(at, 0), all.length - 1)] || tr).focus();
+    tr.scrollIntoView({ block: "nearest" });
+  };
+  const moveRow = (it, step, tr) => {
+    if (mapFilter.value.trim()) { toast("絞り込みを消すと、行を並べ替えられます"); return; }
+    const at = map.items.indexOf(it);
+    const to = at + step;
+    if (at === -1 || to < 0 || to >= map.items.length) return;
+    const where = rowControls(tr).indexOf(document.activeElement);
+    map.items.splice(at, 1);
+    map.items.splice(to, 0, it);
+    renderMap();
+    updateDirty();
+    refocus(it, where);
+    setText($("#map-live"), `${to + 1} 行目へ動かしました`);
+  };
+  const copyRow = (it) => {
+    const at = map.items.indexOf(it);
+    const copy = { id: nextId++, cells: it.cells ? { ...it.cells } : null, comment: it.comment, status: it.status };
+    map.items.splice(at + 1, 0, copy);
+    if (mapFilter.value) mapFilter.value = "";
+    renderMap();
+    updateDirty();
+    refocus(copy, 0);
+    setText($("#map-live"), "行を複製しました");
+  };
+  // what a row's place is: a folder or a file, each chosen in its own dialog
+  const pickFor = () => chooseAction("場所を選ぶ", "地図に書く場所は、フォルダとファイルのどちらですか？", "フォルダを選ぶ…", "ファイルを選ぶ…")
+    .then((r) => (r === "cancel" ? null : api.pick(r === "ok" ? "folder" : "file")));
 
   const mapRow = (it) => {
-    const tr = h("tr", { class: contentOf(it) !== savedById.get(it.id) ? "edited" : null });
+    const tr = h("tr", { class: contentOf(it) !== savedById.get(it.id) ? "edited" : null, "data-id": String(it.id) });
     const del = h("button", { type: "button", class: "icon danger", text: "×", title: "行を削除", "aria-label": "行を削除",
       onclick: () => removeRow(it) });
+    // up and down are for the mouse; the keyboard has Alt+↑ and Alt+↓ anywhere in the row
+    const up = h("button", { type: "button", class: "icon move", text: "↑", title: "上へ（Alt+↑）", "aria-label": "行を上へ", tabindex: "-1",
+      onclick: () => moveRow(it, -1, tr) });
+    const down = h("button", { type: "button", class: "icon move", text: "↓", title: "下へ（Alt+↓）", "aria-label": "行を下へ", tabindex: "-1",
+      onclick: () => moveRow(it, 1, tr) });
+    const dup = h("button", { type: "button", class: "icon", text: "⧉", title: "行を複製", "aria-label": "行を複製", onclick: () => copyRow(it) });
+    tr.addEventListener("keydown", (e) => {
+      if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown") && !composing(e)) {
+        e.preventDefault();
+        moveRow(it, e.key === "ArrowUp" ? -1 : 1, tr);
+      }
+    });
     if (!it.cells) {
       tr.classList.add("comment");
       const input = h("input", { type: "text", "aria-label": "メモの行（# で始まる行）" });
       input.value = it.comment;
       input.addEventListener("input", () => { it.comment = input.value; touched(it, tr); });
-      tr.append(h("td", { colspan: "4" }, input), h("td", {}, h("div", { class: "ops" }, del)));
+      tr.append(h("td", { colspan: "4" }, input), h("td", {}, h("div", { class: "ops" }, up, down, dup, del)));
       return tr;
     }
     const cell = (name, label, extra) => {
@@ -3476,15 +3543,16 @@ MANAGE_JS = r"""(() => {
         }).catch(failed("インデックスに追加できませんでした")) }) : null);
     };
     path.addEventListener("change", () => api.describe(path.value).then((st) => { it.status = st; showMark(); }).catch(() => {}));
-    const pick = h("button", { type: "button", class: "icon", text: "…", title: "フォルダを選ぶ", "aria-label": "フォルダを選ぶ",
-      onclick: () => api.pick("folder").then((chosen) => {
+    const pick = h("button", { type: "button", class: "btn pick", text: "参照…", title: "フォルダかファイルを選ぶ",
+      "aria-label": "場所をフォルダかファイルから選ぶ",
+      onclick: () => pickFor().then((chosen) => {
         if (!chosen) return;
         path.value = chosen;
         it.cells.path = chosen;
         touched(it, tr);
         editing(false);
         path.dispatchEvent(new Event("change"));
-      }).catch(failed("フォルダを選べませんでした")) });
+      }).catch(failed("場所を選べませんでした")) });
     const open = h("button", { type: "button", class: "icon", text: "↗", title: "エクスプローラーで開く", "aria-label": "エクスプローラーで開く",
       onclick: () => {
         if (!saved()) { toast("保存してから開いてください"); return; }
@@ -3502,7 +3570,7 @@ MANAGE_JS = r"""(() => {
       h("td", {}, cell("section", "見出し・位置", { placeholder: isFile || fresh ? "例: 3.2、p.12" : null })),
       h("td", {}, cell("kind", "種類", { list: "map-kinds", placeholder: fresh ? "仕様書 など" : null })),
       h("td", {}, cell("note", "メモ", { placeholder: fresh ? "検索の手がかりになる言葉" : null })),
-      h("td", {}, h("div", { class: "ops" }, it.status && ["folder", "file"].includes(it.status.kind) ? open : null, del)));
+      h("td", {}, h("div", { class: "ops" }, it.status && ["folder", "file"].includes(it.status.kind) ? open : null, up, down, dup, del)));
     return tr;
   };
 
@@ -3545,23 +3613,66 @@ MANAGE_JS = r"""(() => {
     renderMap();
     updateDirty();
   };
+  // the map could not be read (the file locked or unreadable): said in place with a way to try
+  // again, and nothing can be added meanwhile, as edits to a map not loaded could never be saved
+  const mapFailed = (e) => {
+    $("#map-failed").hidden = false;
+    setText($("#map-failed-text"), reason(e));
+    setText($("#map-summary"), "地図を読み込めませんでした。");
+  };
+  const mapReady = () => {
+    $("#map-failed").hidden = true;
+    document.querySelectorAll("[data-act=map-add]").forEach((b) => { b.disabled = !map.loaded; });
+  };
+  const statusesOf = (items) => JSON.stringify(items.map((it) => it.status || null));
   const loadMap = (force) => {
     if (!force && mapDirty()) return Promise.resolve();
-    return api.notes().then((data) => { if (force || !mapDirty()) applyMap(data); })
-      .catch(failed("地図を読み込めませんでした"));
+    return api.notes().then((data) => {
+      if (!force && mapDirty()) return;
+      // coming back to the window loads the map again: made anew only when the file (or what its
+      // rows point at) changed, so a cell clicked into keeps the keyboard
+      if (!force && map.loaded && data.version === map.version && statusesOf(data.items) === statusesOf(map.items)) return;
+      applyMap(data);
+      mapReady();
+    }).catch((e) => {
+      if (map.loaded) failed("地図を読み込めませんでした")(e);
+      else mapFailed(e);
+    });
   };
-  const saveMap = () => {
+  // how many rows differ from the file: changed, added (with something in them) or removed
+  const unsavedRows = () => {
+    const ids = new Set(map.items.map((it) => it.id));
+    const changed = map.items.filter((it) => contentOf(it) !== savedById.get(it.id)
+      && (!it.cells || savedById.has(it.id) || Object.values(it.cells).some((v) => String(v).trim()))).length;
+    return changed + [...savedById.keys()].filter((id) => !ids.has(id)).length;
+  };
+  const revertMap = () => {
     if (!mapDirty()) return;
-    api.save_notes(payload(), map.version).then((data) => {
+    const n = unsavedRows();
+    confirmAction("変更を取り消しますか？", n ? `保存していない ${n} 行の変更を捨てます。` : "行の並べ替えを元に戻します。", "変更を捨てる", true)
+      .then((ok) => (ok ? loadMap(true).then(() => toast("変更を取り消しました")) : null));
+  };
+  const saveMap = (overwrite = false) => {
+    if (!mapDirty()) return;
+    api.save_notes(payload(), map.version, overwrite).then((data) => {
       applyMap(data);
       toast("地図を保存しました");
     }).catch((e) => {
       const message = reason(e);
-      if (/ほかで変更/.test(message)) toast(message, { label: "読み込み直す", run: () => loadMap(true) }, true);
-      else toast(`保存できませんでした: ${message}`, null, true);
+      if (!/ほかで変更/.test(message)) { toast(`保存できませんでした: ${message}`, null, true); return; }
+      // changed in Excel meanwhile: which one is kept is the user's choice, not a reload that drops theirs
+      chooseAction("地図のファイルがほかで変更されています",
+        "このウィンドウで開いた後に、Excel などで地図のファイルが変更されました。\n"
+          + "「自分の変更で上書き」はほかでの変更を消し、「ファイルの内容を読む」はここでの変更を捨てます。",
+        "自分の変更で上書き", "ファイルの内容を読む", true)
+        .then((r) => {
+          if (r === "ok") saveMap(true);
+          else if (r === "alt") loadMap(true).then(() => toast("ファイルの内容を読み込みました"));
+        });
     });
   };
   const addMapRow = () => {
+    if (!map.loaded) return;
     if (mapFilter.value) mapFilter.value = "";
     const it = { id: nextId++, cells: { path: "", section: "", kind: "", note: "" }, status: null };
     map.items.push(it);
@@ -3574,6 +3685,7 @@ MANAGE_JS = r"""(() => {
   const addToMap = (root) => {
     showTab("map");
     loadMap(false).then(() => {
+      if (!map.loaded) return;  // said in the tab, with 再試行
       if (mapFilter.value) mapFilter.value = "";
       const it = { id: nextId++, cells: { path: root.path, section: "", kind: "", note: "" }, status: { kind: "folder", indexed: true } };
       map.items.push(it);
@@ -5176,7 +5288,8 @@ MANAGE_JS = r"""(() => {
     }
     else if (what === "map-add") addMapRow();
     else if (what === "map-save") saveMap();
-    else if (what === "map-revert") loadMap(true).then(() => toast("変更を取り消しました"));
+    else if (what === "map-revert") revertMap();
+    else if (what === "map-retry") loadMap(true);
     else if (what === "map-excel") {
       api.open_notes().then(() => toast("Excel で開きました。Excel で開いている間は、ここから保存できません。Excel で保存したら、このウィンドウに戻ると読み込み直します"))
         .catch(failed("開けませんでした"));
