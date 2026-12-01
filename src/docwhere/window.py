@@ -607,6 +607,28 @@ class Api:
         return True
 
     @bridge_method
+    def keep_question(self, name: str, on: bool) -> bool:
+        """Keep the reading view ``name`` however old it gets, or let it be pruned again."""
+        from docwhere.viewer import set_kept
+
+        views = self._db.with_name("views")
+        done = set_kept(views, str(name), bool(on))
+        if done:
+            sign_page(self._db, views / "index.html")
+        return done
+
+    @bridge_method
+    def forget_question(self, name: str) -> bool:
+        """Delete the reading view ``name`` and its row in the history."""
+        from docwhere.viewer import forget_view
+
+        views = self._db.with_name("views")
+        done = forget_view(views, str(name))
+        if done:
+            sign_page(self._db, views / "index.html")
+        return done
+
+    @bridge_method
     def copy_page(self, pdf: str, page: int, terms: list, quotes: list, region: list | None, source: str,
                   trail: list, printed: int | None, partial: list | None = None, circles: list | None = None) -> str:
         """Put the page (or ``region`` of it: [x0, y0, x1, y1] as fractions of its width and

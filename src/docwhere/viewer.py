@@ -494,46 +494,128 @@ def save_view(folder: Path, page: str, title: str, answer: str, sign=None, liste
     while out.exists():
         out, i = folder / f"{stamp}-{i}.html", i + 1
     out.write_text(page, encoding="utf-8")
-    prune(folder, VIEW_PATTERN, **VIEW_RETENTION)
+    history = _read_history(folder)
+    prune(folder, VIEW_PATTERN, **VIEW_RETENTION, keep={h["file"] for h in history if h.get("kept")})
 
     if not listed:
         if sign is not None:
             sign(out)
         _drop_orphan_signatures(folder)
         return out
-    log = folder / "history.json"
-    try:
-        history = json.loads(log.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        history = []
     # The same question shown again (a quote reworded, a page added, the answer put otherwise)
     # takes the place of its earlier showing: listed again and again, it pushes the other
-    # questions out of the history.
+    # questions out of the history. One the user chose to keep stays kept.
+    kept = any(h.get("kept") for h in history if h.get("title") == title)
     history = [h for h in history if h.get("title") != title]
-    entry = {"file": out.name, "title": title, "answer": answer, "when": time.strftime("%Y-%m-%d %H:%M")}
+    entry = {"file": out.name, "title": title, "answer": answer, "when": time.strftime("%Y-%m-%d %H:%M"), **page_facts(page)}
     if source in HISTORY_SOURCES:
         entry["source"] = source
+    if kept:
+        entry["kept"] = True
     history.insert(0, entry)
-    history = [h for h in history if (folder / Path(h["file"]).name).exists()]
-    log.write_text(json.dumps(history, ensure_ascii=False, indent=1), encoding="utf-8")
-
-    def shown_source(h: dict) -> str:
-        label = HISTORY_SOURCES.get(h.get("source", ""))
-        return f'・{esc(label)}' if label else ""  # older entries did not keep it
-
-    items = "".join(
-        f'<li><a href="{esc(Path(h["file"]).name)}"><span class="q">{esc(h["title"])}</span>'
-        + (f'<span class="a"><span>{esc(h["answer"])}</span></span>' if h["answer"] else "")
-        + f'<small>{esc(h["when"])}{shown_source(h)}</small></a></li>'
-        for h in history
-    )
-    body = _HISTORY_BODY.format(keep=VIEW_RETENTION["max_keep"], days=VIEW_RETENTION["max_age"] // DAY, items=items)
-    (folder / "index.html").write_text(PAGE_TEMPLATE.format(csp=STATIC_CSP, title="質問の履歴", style=STYLE, body=body), encoding="utf-8")
+    _write_history(folder, history)
     if sign is not None:
         sign(out)
         sign(folder / "index.html")
     _drop_orphan_signatures(folder)
     return out
+
+
+def _read_history(folder: Path) -> list[dict]:
+    """The history's entries, newest first; entries that are not well formed are skipped."""
+    try:
+        history = json.loads((folder / "history.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(history, list):
+        return []
+    out = []
+    for h in history:
+        if isinstance(h, dict) and isinstance(h.get("file"), str):
+            out.append({**h, "file": Path(h["file"]).name, "title": str(h.get("title", "")),
+                        "answer": str(h.get("answer", "")), "when": str(h.get("when", ""))})
+    return out
+
+
+def _write_history(folder: Path, history: list[dict]) -> None:
+    """Save the history (entries whose page is gone dropped) and write the history page from it."""
+    history = [h for h in history if (folder / h["file"]).exists()]
+    (folder / "history.json").write_text(json.dumps(history, ensure_ascii=False, indent=1), encoding="utf-8")
+    items = "".join(_history_item(h) for h in history)
+    body = _HISTORY_BODY.format(min_keep=VIEW_RETENTION["min_keep"], keep=VIEW_RETENTION["max_keep"],
+                                days=VIEW_RETENTION["max_age"] // DAY, mb=VIEW_RETENTION["max_bytes"] // MB,
+                                items=items or '<li class="empty">まだ質問はありません。</li>')
+    (folder / "index.html").write_text(PAGE_TEMPLATE.format(csp=STATIC_CSP, title="質問の履歴", style=STYLE, body=body), encoding="utf-8")
+
+
+HISTORY_FILES = 3  # file names shown on a history row; the rest are counted
+
+
+def _history_item(h: dict) -> str:
+    name = esc(h["file"])
+    facts = []
+    if isinstance(h.get("evidence"), int) and h["evidence"]:
+        facts.append(f"根拠 {h['evidence']} 件")
+    files = [str(f) for f in h.get("files") or () if f][:50]
+    if files:
+        shown = "、".join(files[:HISTORY_FILES]) + (f" ほか {len(files) - HISTORY_FILES} 件" if len(files) > HISTORY_FILES else "")
+        facts.append(shown)
+    if h.get("source") in HISTORY_SOURCES:  # older entries did not keep it
+        facts.append(HISTORY_SOURCES[h["source"]])
+    kept = bool(h.get("kept"))
+    tag = '<span class="tag kept-tag">残す</span>' if kept else ""
+    return (f'<li data-file="{name}"{" data-kept" if kept else ""}>'
+            f'<a href="{name}"><span class="q">{esc(h["title"])}</span>'
+            + (f'<span class="a"><span>{esc(h["answer"])}</span></span>' if h["answer"] else "")
+            + (f'<span class="facts-line">{esc(" ・ ".join(facts))}</span>' if facts else "")
+            + f'<small>{esc(h["when"])}</small>{tag}</a>'
+            f'<span class="row-ops" data-live hidden>'
+            f'<button type="button" class="quiet" data-keep="{name}" aria-pressed="{str(kept).lower()}"'
+            f' title="古くなっても自動では削除しません">残す</button>'
+            f'<button type="button" class="quiet" data-forget="{name}" title="この質問の読み取り画面を削除します">削除</button></span></li>')
+
+
+def page_facts(page: str) -> dict:
+    """What a history row says about a reading view besides its question: how many pieces of
+    evidence it shows and the names of its documents, read back from the page itself."""
+    import re
+
+    evidence = len(re.findall(r'<div class="evidence st-\w+" id="ev\d+"', page))
+    files = list(dict.fromkeys(html.unescape(m) for m in re.findall(r'<article class="hit[^"]*" id="hit\d+"[^>]*>\s*<header>\s*<h2>([^<]*)</h2>', page)))
+    facts: dict = {"evidence": evidence, "files": files}
+    if "<span>社内 wiki</span>" in page:
+        facts["source"] = "wiki"
+    return facts
+
+
+def set_kept(folder: Path, file: str, on: bool) -> bool:
+    """Keep the reading view ``file`` however old it gets (``on``), or let it be pruned again;
+    rewrites the history page. False when ``file`` is not in the history."""
+    history = _read_history(folder)
+    entry = next((h for h in history if h["file"] == file), None)
+    if entry is None:
+        return False
+    if on:
+        entry["kept"] = True
+    else:
+        entry.pop("kept", None)
+    _write_history(folder, history)
+    return True
+
+
+def forget_view(folder: Path, file: str) -> bool:
+    """Delete the reading view ``file`` and its entry in the history; rewrites the history page.
+    False when ``file`` is not a reading view in the history."""
+    import re
+
+    history = _read_history(folder)
+    if not re.fullmatch(r"[0-9][0-9-]*\.html", file) or not any(h["file"] == file for h in history):
+        return False
+    (folder / file).unlink(missing_ok=True)
+    Path(str(folder / file) + ".sig").unlink(missing_ok=True)
+    _write_history(folder, [h for h in history if h["file"] != file])
+    _drop_orphan_signatures(folder)
+    return True
 
 
 def _drop_orphan_signatures(folder: Path) -> None:
@@ -542,15 +624,19 @@ def _drop_orphan_signatures(folder: Path) -> None:
             signature.unlink(missing_ok=True)
 
 
-def prune(folder: Path, pattern: str, min_keep: int, max_keep: int, max_age: float, max_bytes: int) -> int:
+def prune(folder: Path, pattern: str, min_keep: int, max_keep: int, max_age: float, max_bytes: int,
+          keep: set[str] = frozenset()) -> int:
     """Delete files matching ``pattern`` in ``folder``, newest first kept; return bytes freed.
 
     The newest ``min_keep`` always stay. After those, a file goes when it is past the
     ``max_keep``-th, older than ``max_age`` seconds, or would push the running total of the
-    newer files past ``max_bytes``.
+    newer files past ``max_bytes``. Files named in ``keep`` (pages the user chose to keep)
+    always stay and count toward none of the limits.
     """
     files = []
     for f in folder.glob(pattern):
+        if f.name in keep:
+            continue
         try:
             files.append((f, f.stat()))
         except OSError:
@@ -2049,6 +2135,20 @@ mark.ans { background: var(--marker-soft); font-weight: 700; }
 .history .a span { background: linear-gradient(transparent 60%, var(--marker-soft) 60%); }
 .history small { color: var(--muted); font-size: 12px; }
 
+.history .facts-line { display: block; margin: 2px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.history-list li { position: relative; }
+.history-list li.empty { color: var(--muted); }
+.history .row-ops { position: absolute; top: 10px; right: 10px; display: inline-flex; gap: 2px; }
+.history .row-ops[hidden] { display: none; }
+.history .row-ops button { padding: 1px 8px; font-size: 12px; }
+.history .row-ops [aria-pressed="true"] { border-color: var(--marker-line); background: var(--marker-soft); }
+.history li:has(.row-ops:not([hidden])) a { padding-right: 130px; }
+.history .kept-tag { margin-left: 8px; background: var(--marker-soft); }
+.history li[data-kept] a { border-left-color: var(--marker-line); }
+.history-find { display: flex; align-items: center; gap: 10px; margin: 16px 0 0; }
+.history-find[hidden] { display: none; }
+.history-find input { flex: 1; max-width: 26em; padding: 5px 10px; font: inherit; font-size: 14px; color: var(--ink);
+#history-count { color: var(--muted); font-size: 12px; }
 /* live reader (served pages only) */
 button { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--rule);
   border-radius: 4px; padding: 3px 10px; cursor: pointer; }
@@ -2200,8 +2300,9 @@ RESULT_BODY = """<div class="{layout}">
 </div>"""
 
 _HISTORY_BODY = """<div class="wrap history">
-<h1>質問の履歴</h1><p class="note">新しい順に最大 {keep} 件。{days} 日を過ぎたものは自動で削除されます。</p>
-<ol>{items}</ol>
+<h1>質問の履歴</h1><p class="note">新しい {min_keep} 件は必ず残ります。それより古いものは、{keep} 件・{days} 日・{mb} MB のどれかを超えると古い順に自動で削除されます。「残す」にしたものは削除されません。</p>
+<p class="history-find" data-live hidden><input type="search" id="history-filter" placeholder="質問を絞り込む" aria-label="質問を絞り込む" autocomplete="off"><span id="history-count" role="status"></span></p>
+<ol class="history-list">{items}</ol>
 </div>"""
 
 
@@ -3099,6 +3200,64 @@ APP_JS = r"""(() => {
         a.querySelector("header h2").after(note);  // first thing read on the card
       });
     }, () => {});
+  }
+
+  // ---- the history page: narrow the list, keep a question from being deleted, delete one
+  const historyList = document.querySelector(".history-list");
+  if (historyList) {
+    const filter = document.getElementById("history-filter");
+    const said = document.getElementById("history-count");
+    const fold = (t) => t.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
+    let rows = all("li[data-file]", historyList);
+    rows.forEach((row) => { row.dataset.find = fold(row.querySelector("a").textContent); });
+    const narrow = () => {
+      const words = filter.value.normalize("NFKC").toLowerCase().split(/\s+/).filter(Boolean);
+      let shown = 0;
+      for (const row of rows) {
+        row.hidden = words.length > 0 && !words.every((w) => row.dataset.find.includes(w));
+        if (!row.hidden) shown++;
+      }
+      said.textContent = words.length ? `${rows.length} 件中 ${shown} 件` : "";
+    };
+    filter.addEventListener("input", narrow);
+    filter.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && filter.value) { event.preventDefault(); event.stopPropagation(); filter.value = ""; narrow(); }
+      if (event.key === "Enter") { const first = rows.find((row) => !row.hidden); if (first) first.querySelector("a").click(); }
+    });
+    historyList.addEventListener("click", async (event) => {
+      const keep = event.target.closest("[data-keep]");
+      const forget = event.target.closest("[data-forget]");
+      if (!keep && !forget) return;
+      event.preventDefault();
+      const row = (keep || forget).closest("li");
+      const title = row.querySelector(".q").textContent;
+      try {
+        const api = await bridge();
+        if (keep) {
+          const on = keep.getAttribute("aria-pressed") !== "true";
+          if (!(await api.keep_question(keep.dataset.keep, on))) throw new Error("この質問はもう履歴にありません");
+          keep.setAttribute("aria-pressed", String(on));
+          row.toggleAttribute("data-kept", on);
+          const tag = row.querySelector(".kept-tag");
+          if (on && !tag) {
+            const t = document.createElement("span");
+            t.className = "tag kept-tag";
+            t.textContent = "残す";
+            row.querySelector("a").append(t);
+          } else if (!on && tag) tag.remove();
+          toast(on ? `「${title}」は古くなっても削除されません` : `「${title}」の「残す」を外しました`);
+        } else {
+          if (!confirm(`「${title}」の読み取り画面を削除します。元には戻せません。`)) return;
+          if (!(await api.forget_question(forget.dataset.forget))) throw new Error("この質問はもう履歴にありません");
+          const next = row.nextElementSibling || row.previousElementSibling;
+          row.remove();
+          rows = rows.filter((r) => r !== row);
+          narrow();
+          if (next && next.querySelector("a")) next.querySelector("a").focus();
+          toast(`「${title}」を削除しました`);
+        }
+      } catch (e) { failed(keep ? "「残す」を変えられませんでした" : "削除できませんでした")(e); }
+    });
   }
 
   // ---- questions: the one asked before and after this one, from the history

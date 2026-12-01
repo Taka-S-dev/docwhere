@@ -144,7 +144,8 @@ def test_the_history_keeps_where_each_answer_was_looked_for(tmp_path, shown):
     history = json.loads((tmp_path / "views" / "history.json").read_text(encoding="utf-8"))
     assert [(h["title"], h["source"]) for h in history] == [("焼成の温度", "wiki"), ("発酵の時間", "files")]
     listed = (tmp_path / "views" / "index.html").read_text(encoding="utf-8")
-    assert listed.index("焼成の温度") < listed.index("・wiki</small>") < listed.index("発酵の時間") < listed.index("・手元の資料</small>")
+    # each row names where its answer was looked for among the row's facts
+    assert listed.index("焼成の温度") < listed.index(">wiki</span>") < listed.index("発酵の時間") < listed.index(">手元の資料</span>")
 
 
 def test_an_entry_of_an_older_history_is_listed_without_a_source(tmp_path):
@@ -154,7 +155,8 @@ def test_an_entry_of_an_older_history_is_listed_without_a_source(tmp_path):
     save_view(folder, "<p/>", "古い質問", "")
     save_view(folder, "<p/>", "新しい質問", "", source="unknown")  # not one of the sources: not kept
     assert all("source" not in h for h in json.loads((folder / "history.json").read_text(encoding="utf-8")))
-    assert "・" not in (folder / "index.html").read_text(encoding="utf-8").split("<ol>")[1]
+    listed = (folder / "index.html").read_text(encoding="utf-8")
+    assert "手元の資料" not in listed and ">wiki<" not in listed
 
 
 def test_each_word_and_powerpoint_file_to_export_is_said_before_it_is_exported(tmp_path, monkeypatch):
