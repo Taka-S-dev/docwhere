@@ -62,6 +62,11 @@ from docwhere.search import SYNONYMS_NAME  # noqa: E402  (kept importable from h
 PREVIEW_DPI = 110  # a page drawn in the search tab's pane: about the pane's width, small enough to send at once
 PREVIEW_MODES = ("text", "page")  # the search tab's pane: the section's text, or its page as a picture
 PREVIEW_MAX_SIDE = 2000  # pixels: a drawing sheet (A0) is drawn smaller, not at 3600 x 5100
+PREVIEW_MAX_SCALE = 3.0  # the screen's scale the pane's page is drawn for at most (a 4K screen at 300%)
+# the index window's zoom (Ctrl+wheel, Ctrl+plus and minus), kept for the next start as the
+# reading window keeps its own; the steps are a browser's
+ZOOM_STEPS = (0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0)
+CSV_NAME = "検索結果"  # the name the save dialog offers for the result list, with the date after it
 # PyMuPDF must not be used from two threads at once, and each bridge call runs on a thread of
 # its own; one page (or one Office export) at a time also keeps the memory and Office use flat
 _PAGES = threading.Lock()  # the user's own wordings searched together (search tab)
@@ -87,18 +92,23 @@ def write_page(db: Path) -> Path:
 TABS = ("folders", "map", "search")
 
 
-def open_manager(db: Path, tab: str = "folders") -> bool:
-    """Show the manager window on ``tab``, starting it if none is running. False when the
-    window cannot be used here (no pywebview, or an index folder that others can write to)."""
+def open_manager(db: Path, tab: str = "folders", query: dict | None = None) -> bool:
+    """Show the manager window on ``tab``, starting it if none is running. With ``query``
+    ({text, scope}: the words, and "" for every folder, a folder of the index or any folder
+    below one, or "kind:仕様書"), the search tab opens with them typed in and searched. False
+    when the window cannot be used here (no pywebview, or an index folder that others can write to)."""
     from docwhere import window
 
     if not window.available() or not private(db.parent):
         return False
+    search = _search_request(query)
+    tab = "search" if search else tab
     write_page(db)
     window.allow_foreground()
-    if window.send(db, {"show": True, "tab": tab}, KIND):
+    if window.send(db, {"show": True, "tab": tab, **({"search": search} if search else {})}, KIND):
         return True
-    background.spawn_detached(["--db", str(db), "manage-window", "--tab", tab])
+    asked = [f"--query={search['text']}", f"--scope={search['scope']}"] if search else []  # "=": words may start with -
+    background.spawn_detached(["--db", str(db), "manage-window", "--tab", tab, *asked])
     deadline = time.monotonic() + START_TIMEOUT
     while time.monotonic() < deadline:
         time.sleep(0.3)
@@ -117,6 +127,87 @@ def _shown_at(raw: list[str], shown: list[tuple[int, str]], line: str | None) ->
         return None
     at = raw.index(line)
     return max(i for i, (start, _) in enumerate(shown) if start <= at)
+
+
+CSV_COLUMNS = ("番号", "ファイル名", "場所", "見出し", "抜粋", "更新日", "パス", "検索語")
+
+
+def _csv_cell(value) -> str:
+    """A cell as Excel will read it: text that starts like a formula is kept as text."""
+    text = " ".join(str(value or "").split())
+    return f"'{text}" if text[:1] in ("=", "+", "-", "@") else text
+
+
+def results_csv(query: str, hits: list[dict]) -> str:
+    """The search tab's hits as a CSV table, one row each in rank order (see CSV_COLUMNS)."""
+    import csv
+    import io
+
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\r\n")
+    writer.writerow(CSV_COLUMNS)
+    for n, hit in enumerate(hits, 1):
+        writer.writerow([n] + [_csv_cell(v) for v in (
+            Path(hit["path"]).name, hit.get("location"), hit.get("crumb") or hit.get("title"),
+            hit.get("snippet"), hit.get("modified"), hit["path"], query)])
+    return out.getvalue()
+
+
+def saved_zoom(db: Path) -> float:
+    """The index window's zoom as last left (1.0 when none was kept, or the file says otherwise)."""
+    try:
+        zoom = float(load_settings(db).get("manage_zoom") or 1.0)
+    except (TypeError, ValueError):
+        return 1.0
+    return min(ZOOM_STEPS[-1], max(ZOOM_STEPS[0], zoom)) if zoom == zoom else 1.0  # NaN is not equal to itself
+
+
+def next_zoom(now: float, step: int) -> float:
+    """The zoom one step up (``step`` > 0) or down from ``now``; 1.0 for ``step`` 0."""
+    if not step:
+        return 1.0
+    if step > 0:
+        return next((z for z in ZOOM_STEPS if z > now + 0.001), ZOOM_STEPS[-1])
+    return next((z for z in reversed(ZOOM_STEPS) if z < now - 0.001), ZOOM_STEPS[0])
+
+
+def _on_ui(form, run) -> None:
+    """Run ``run`` on the window's own thread, where its browser control may be used."""
+    from System import Func, Type  # pythonnet, with pywebview's WinForms window
+
+    form.Invoke(Func[Type](run))
+
+
+def window_zoom(win, factor: float | None = None) -> float | None:
+    """The window's zoom, set to ``factor`` first when given; None where the window has no browser
+    control to ask (another GUI, or none yet)."""
+    form = getattr(win, "native", None)
+    control = getattr(form, "webview", None)
+    if control is None:
+        return None
+    seen: list[float] = []
+
+    def run():
+        if factor is not None:
+            control.ZoomFactor = float(factor)
+        seen.append(float(control.ZoomFactor))
+
+    _on_ui(form, run)
+    return seen[0] if seen else None
+
+
+def _search_request(raw) -> dict | None:
+    """A search asked for from outside the window (the command line, another window): its words
+    and scope, checked; None for anything else."""
+    if not isinstance(raw, dict):
+        return None
+    text = " ".join(str(raw.get("text") or "").split())[:500]
+    return {"text": text, "scope": str(raw.get("scope") or "").strip()[:1000]} if text else None
+
+
+def _search_script(query: dict) -> str:
+    # JSON with every character past ASCII escaped: a JavaScript literal whatever the words hold
+    return f"window.__docwhereSearch && window.__docwhereSearch({json.dumps(query, ensure_ascii=True)})"
 
 
 class ManageApi:
@@ -626,26 +717,29 @@ class ManageApi:
             for n, hit in enumerate(kept, 1):
                 hit["n"] = n  # numbered as shown, so the buttons name the hit they show
             keep(terms + variants, kept)
-            hints = []
+            # what the page tells above the hits, one line each: its kind picks the line's mark and
+            # the one button the page offers with it (see the page's notices)
+            notices = []
             stuck = counted.get("stuck") or narrowed and again.get("stuck")
             if stuck:  # and not searched again below without the exclusions: it would stop the same way
-                hints.append("正規表現の照合に時間がかかりすぎたため、途中で打ち切りました。(a+)+ のように"
-                             "繰り返しの中に繰り返しがある書き方は、何時間もかかることがあります。書き方を変えてください")
+                notices.append({"kind": "stuck", "text": "正規表現の照合に時間がかかりすぎたため、途中で打ち切りました。"
+                                "(a+)+ のような、繰り返しの中に繰り返しがある書き方を変えてください"})
             # nothing found: the ways to loosen the search are counted apart (see relax), once
             # the page has shown that nothing was found
             if capped:
-                hints.append(f"{'、'.join(capped)} は当たる節が多すぎるか、調べるのに時間がかかりすぎるため、一部だけを調べました。"
-                             "探している箇所が出ないときは、語を足して「すべての語を含む」にするか、範囲を絞ってください")
+                notices.append({"kind": "capped", "text": f"{'、'.join(capped)} は当たる節が多すぎるか、調べるのに時間が"
+                                "かかりすぎるため、一部だけを調べました"})
             # said only when it matters: a one-letter term matches nearly everything, and a term
             # under three letters is searched without the index, which shows on a large one
             if not (regex or name):
                 single = [t for t in terms if len(t) == 1]
                 short = [t for t in terms if len(t) < 3]
                 if single:
-                    hints.append(f"{'、'.join(single)} のような 1 文字の語は、ほとんどの節に当たります")
+                    notices.append({"kind": "single", "text": f"{'、'.join(single)} のような 1 文字の語は、ほとんどの節に当たります"})
                 elif short and time.monotonic() - started > SLOW_SHORT:
-                    hints.append(f"{'、'.join(short)} のような 2 文字の語は索引を使わずに探すため、時間がかかります。"
-                                 "3 文字以上の語を足すと速くなります")
+                    notices.append({"kind": "short", "text": f"{'、'.join(short)} のような 2 文字の語は索引を使わずに探すため"
+                                    "遅くなります。3 文字以上の語を足すと速くなります"})
+            hints = [n["text"] for n in notices]
             # each listed file's sections matched in all, for the list grouped by file: of every
             # match when the search counted them (not when a term had more than it looked at),
             # else of the listed hits only
@@ -665,7 +759,7 @@ class ManageApi:
                 "pooled": not narrowed and counted.get("at_least", False),
                 "terms": terms, "variants": variants, "exclude": exclude, "roots": [str(r) for r in roots],
                 "missing": missing, "ms": round((time.monotonic() - started) * 1000), "limit": SEARCH_LIMIT,
-                "facets": facets["counts"], "facet": chosen, "hints": hints,
+                "facets": facets["counts"], "facet": chosen, "hints": hints, "notices": notices,
                 "within": {"path": str(place["at"]), "file": place["file"], "trail": place["trail"],
                            "shown": "\\".join(t["name"] for t in place["trail"][0 if len(scoped) > 1 else 1:])} if place else None,
                 "into": [] if place and place["file"] else self._into(index, roots, pool),
@@ -809,22 +903,31 @@ class ManageApi:
         return {"path": hit["path"], "sections": sections, "pages": pages}
 
     @bridge_method
-    def page_image(self, n: int, convert: bool = False) -> dict:
+    def page_image(self, n: int, convert: bool = False, scale: float = 1.0, page: int | None = None) -> dict:
         """The hit's page as a picture with the terms marked. A Word or PowerPoint file is drawn
         from its PDF export: one made before is used at once, a new one only with ``convert``
-        (Office takes seconds), otherwise ``convert`` in the answer asks for it."""
+        (Office takes seconds), otherwise ``convert`` in the answer asks for it. ``scale`` is the
+        screen's pixels to the page's (its scaling and the window's zoom), so the picture is sharp
+        on a high-DPI screen; ``page`` another page of the same file, turned to in the pane."""
         hit = self._hit(n)
         ext = Path(hit["path"]).suffix.lower()
         if not Path(hit["path"]).is_file():
             return {"note": "ファイルが見つかりません（読み込んだ後に移動か削除されたようです）。本文は読み込んだときのものが見られます。"}
+        try:
+            scale = min(PREVIEW_MAX_SCALE, max(1.0, float(scale)))
+        except (TypeError, ValueError):
+            scale = 1.0
+        if scale != scale:  # NaN
+            scale = 1.0
+        page = page if isinstance(page, int) and not isinstance(page, bool) and page > 0 else None
         self._page_asked += 1
         mine = self._page_asked
         with _PAGES:
             if mine != self._page_asked and not convert:
                 return {"stale": True}  # the pane has moved on to another hit while this one waited
-            return self._draw(hit, ext, bool(convert))
+            return self._draw(hit, ext, bool(convert), scale, page)
 
-    def _draw(self, hit: dict, ext: str, convert: bool) -> dict:
+    def _draw(self, hit: dict, ext: str, convert: bool, scale: float = 1.0, want: int | None = None) -> dict:
         import pymupdf
 
         from docwhere.rendition import SLIDE_EXTS
@@ -837,17 +940,21 @@ class ManageApi:
                 return {"convert": True, "app": "PowerPoint" if ext in SLIDE_EXTS else "Word"}
             return {"note": "PDF に書き出せませんでした（Office がないか、ファイルが開けません）。本文に切り替えて見てください。"
                     if ext != ".pdf" else "この結果にはページの位置がありません。本文に切り替えて見てください。"}
-        page = paged["anchor"]["page"]
+        page = found = paged["anchor"]["page"]
         terms = list(dict.fromkeys([*self._results[0], *hit["terms"]]))
         try:
             with pymupdf.open(paged["pdf"]) as doc:
                 pages = doc.page_count
+                if want is not None and want <= pages:
+                    page = want
                 rect = doc[page - 1].rect
-            dpi = max(1, int(min(PREVIEW_DPI, PREVIEW_MAX_SIDE * 72 / max(rect.width, rect.height, 1))))
+            # sharper on a high-DPI screen, but a drawing sheet stays a size that is sent at once
+            side = PREVIEW_MAX_SIDE * min(scale, 1.5)
+            dpi = max(1, int(min(PREVIEW_DPI * scale, side * 72 / max(rect.width, rect.height, 1))))
             image = render_page(paged["pdf"], page, terms, dpi, "jpeg")
         except (LookupError, RuntimeError, ValueError):  # the file changed since it was read, or will not open
             return {"note": "このページを描けませんでした（読み込んだ後にファイルが変わったようです）。本文に切り替えて見てください。"}
-        return {"src": _data_uri(image), "page": page, "pages": pages, "exported": ext != ".pdf"}
+        return {"src": _data_uri(image), "page": page, "pages": pages, "hit_page": found, "exported": ext != ".pdf"}
 
     @bridge_method
     def map_unsaved(self, unsaved: bool) -> None:
@@ -873,6 +980,42 @@ class ManageApi:
             return order
         kept = load_settings(self._db).get("search_order")
         return kept if kept in RESULT_ORDERS else RESULT_ORDERS[0]
+
+    @bridge_method
+    def zoom(self, step: int) -> float | None:
+        """Ctrl+plus, Ctrl+minus and Ctrl+0: the window's zoom a step up or down (``step`` 1 or -1)
+        or back to 100% (0), kept for the next start. Ctrl+wheel is the browser control's own;
+        the window keeps what it does too (see run). None where the window has no zoom."""
+        now = window_zoom(self._window)
+        if now is None:
+            return None
+        step = step if isinstance(step, int) and not isinstance(step, bool) else 0
+        done = window_zoom(self._window, next_zoom(now, max(-1, min(1, step))))
+        if done is not None:
+            save_settings(self._db, manage_zoom=round(done, 3))
+        return done
+
+    @bridge_method
+    def export_csv(self) -> str | None:
+        """Save the hits of the last search, every one in rank order, as a CSV file where the user
+        chooses (UTF-8 with a BOM, so Excel reads the Japanese); its path, or None if cancelled."""
+        import webview
+
+        hits = self._results[1]
+        if not hits:
+            raise LookupError("保存する結果がありません。先に検索してください")
+        if self._window is None:
+            return None
+        chosen = self._window.create_file_dialog(
+            webview.FileDialog.SAVE, save_filename=f"{CSV_NAME}_{time.strftime('%Y%m%d_%H%M')}.csv",
+            file_types=("CSV ファイル (*.csv)",))
+        if not chosen:
+            return None
+        path = Path(chosen if isinstance(chosen, str) else chosen[0])
+        if path.suffix.lower() != ".csv":
+            path = path.with_name(path.name + ".csv")
+        path.write_text(results_csv(self._query, hits), encoding="utf-8-sig", newline="")
+        return str(path)
 
     # ---- a search that found nothing: the ways to loosen it, each with what it would find
 
@@ -1408,8 +1551,9 @@ class ManageApi:
 # ---- the window process ----------------------------------------------------------------------
 
 
-def run(db: Path, tab: str = "folders") -> None:
-    """The manager window process: show the page and come to the front when asked again."""
+def run(db: Path, tab: str = "folders", query: dict | None = None) -> None:
+    """The manager window process: show the page and come to the front when asked again.
+    ``query`` is a search to type in and run once the page shows (see open_manager)."""
     import pywintypes
     import webview
 
@@ -1438,9 +1582,36 @@ def run(db: Path, tab: str = "folders") -> None:
         min_size=(720, 520), text_select=True,
     )
     api._window = win
+    asked = [search] if (search := _search_request(query)) else []  # run once, on the first page shown
+    zoom_kept: list[bool] = []
 
     def distrust() -> None:
         api._trusted = False
+
+    def keep_zoom(sender, _args) -> None:  # Ctrl+wheel, on the window's own thread
+        try:
+            save_settings(db, manage_zoom=round(float(sender.ZoomFactor), 3))
+        except (OSError, ValueError):
+            log.exception("keeping the index window's zoom failed")
+
+    def zoom_as_left() -> None:
+        """The zoom the window was left at, and from now on every change kept (once per window)."""
+        form = getattr(win, "native", None)
+        control = getattr(form, "webview", None)
+        if control is None or zoom_kept:
+            return
+        zoom_kept.append(True)
+        start = saved_zoom(db)
+
+        def hook():
+            if abs(start - 1.0) > 0.001:
+                control.ZoomFactor = start
+            control.ZoomFactorChanged += keep_zoom
+
+        try:
+            _on_ui(form, hook)
+        except Exception:  # noqa: BLE001  (the .NET side's errors: the window works without it)
+            log.exception("restoring the index window's zoom failed")
 
     def inject() -> None:
         url = urlparse(win.get_current_url() or "")
@@ -1448,6 +1619,9 @@ def run(db: Path, tab: str = "folders") -> None:
         if shown == page and viewer_window.page_signed(db, shown):
             api._trusted = True
             win.evaluate_js(MANAGE_JS)
+            if asked:
+                win.evaluate_js(_search_script(asked.pop()))
+            zoom_as_left()
 
     def remember() -> None:
         try:
@@ -1485,7 +1659,10 @@ def run(db: Path, tab: str = "folders") -> None:
                 log.exception("answering a request for the index window failed")
             finally:
                 conn.close()
-            if message.get("tab") in TABS and api._trusted:
+            search = _search_request(message.get("search"))
+            if search and api._trusted:
+                win.evaluate_js(_search_script(search))  # shows the search tab, with the words searched
+            elif message.get("tab") in TABS and api._trusted:
                 win.evaluate_js(f"window.__docwhereTab && window.__docwhereTab({message['tab']!r})")
             try:
                 viewer_window.bring_to_front(False)

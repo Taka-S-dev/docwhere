@@ -312,3 +312,62 @@ def test_the_discard_question_defaults_to_keeping_the_edits(monkeypatch):
     assert hwnd == 0 and "保存していない変更" in text and flags & 0x100  # the second button, "no", is the default
     monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=SimpleNamespace(MessageBoxW=lambda *a: 6)), raising=False)
     assert manage.ask_discard(99) is True
+
+
+# ---- a search asked for, and the zoom kept
+
+
+def test_a_search_asked_for_at_start_runs_once_after_the_script(stage, monkeypatch):
+    seen = {}
+
+    def scenario(win, listener):
+        win.events.loaded.fire()
+        win.events.loaded.fire()  # the page shown again: the search is not asked again
+        seen["scripts"] = list(win.scripts)
+
+    started = stage.started
+    started["scenario"] = scenario
+    manage.run(stage.db, "search", {"text": "dough", "scope": ""})
+    assert seen["scripts"] == [manage.MANAGE_JS, manage._search_script({"text": "dough", "scope": ""}), manage.MANAGE_JS]
+
+
+def test_a_search_sent_to_a_running_window_is_run_there(stage):
+    seen = {}
+
+    def scenario(win, listener):
+        win.events.loaded.fire()
+        conn = _Conn(json.dumps({"show": True, "tab": "search", "search": {"text": "proof", "scope": "kind:x"}}).encode())
+        listener.waiting.put(conn)
+        for _ in range(250):
+            if conn.closed and stage.raised:
+                break
+            threading.Event().wait(0.02)
+        seen["scripts"] = list(win.scripts)
+
+    stage.run(scenario)
+    assert seen["scripts"] == [manage.MANAGE_JS, manage._search_script({"text": "proof", "scope": "kind:x"})]
+
+
+def test_the_zoom_left_is_put_back_and_every_change_is_kept(stage, monkeypatch):
+    from docwhere.settings import save_settings
+
+    class Control:
+        def __init__(self):
+            self.ZoomFactor, self.ZoomFactorChanged = 1.0, _Event()
+
+    control = Control()
+    monkeypatch.setattr(manage, "_on_ui", lambda form, run: run())
+    save_settings(stage.db, manage_zoom=1.25)
+    seen = {}
+
+    def scenario(win, listener):
+        win.native = SimpleNamespace(webview=control)
+        win.events.loaded.fire()
+        win.events.loaded.fire()  # hooked once
+        seen["zoom"], seen["hooks"] = control.ZoomFactor, len(control.ZoomFactorChanged.handlers)
+        control.ZoomFactor = 1.75  # Ctrl+wheel
+        control.ZoomFactorChanged.handlers[0](control, None)
+
+    stage.run(scenario)
+    assert seen == {"zoom": 1.25, "hooks": 1}
+    assert load_settings(stage.db)["manage_zoom"] == 1.75

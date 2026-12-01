@@ -244,6 +244,10 @@ def _parser() -> argparse.ArgumentParser:
                        "progress, and updating, stopping, adding folders and exclusions; and the notes map to view and edit")
     p.add_argument("--map", action="store_true", help="open on the notes map (notes.csv) instead of the folders")
     p.add_argument("--search", action="store_true", help="open on the search, for a person to search the index")
+    p.add_argument("--query", metavar="TEXT", help="open on the search with these words typed in and searched "
+                   "(write --query=TEXT when the words start with -)")
+    p.add_argument("--scope", metavar="FOLDER", default="", help="with --query: search only this indexed folder "
+                   "(or a folder below one), or kind:KIND for the folders the notes map gives that kind")
     p.add_argument("--update", nargs="*", type=Path, metavar="FOLDER",
                    help="first hand these folders (default: every indexed folder) to the background reading, which "
                         "reads what is new or changed; a folder not indexed yet is added. The window shows the progress")
@@ -258,6 +262,8 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("manage-window", help=argparse.SUPPRESS)  # the index window process (started by manage)
     p.add_argument("--tab", choices=("folders", "map", "search"), default="folders")
+    p.add_argument("--query", default="")
+    p.add_argument("--scope", default="")
     p.set_defaults(func=cmd_manage_window)
 
     p = sub.add_parser("clean", help="delete every saved view page, snapshot and Word/PowerPoint PDF export (all are also pruned automatically)")
@@ -1206,13 +1212,16 @@ def cmd_manage(args) -> int:
     if queued:
         print(f"updating in the background: {', '.join(str(f) for f in queued)}"
               " (searches meanwhile answer from what is read; docwhere status shows how far it got)")
-    if not manage.open_manager(path, "map" if args.map else "search" if args.search else "folders"):
+    tab = "map" if args.map else "search" if args.search else "folders"
+    scope = args.scope if not args.scope or args.scope.startswith("kind:") else str(Path(args.scope).resolve())
+    asked = [{"text": args.query, "scope": scope}] if args.query else []  # opens on the search, searched
+    if not manage.open_manager(path, tab, *asked):
         if sys.stderr is None:  # started from the Start menu, without a console: nothing printed is seen
             from docwhere import links
             from docwhere.window import title
 
             try:
-                links.message_box("窓を開けませんでした。WebView2 ランタイムが入っていないか、インデックスのフォルダに"
+                links.message_box("ウィンドウを開けませんでした。WebView2 ランタイムが入っていないか、インデックスのフォルダに"
                                   "ほかの人も書き込めるためです。くわしくは docwhere doctor で確かめられます。", title(path))
             except Exception:
                 pass  # no desktop to show it on
@@ -1244,7 +1253,7 @@ def cmd_manage_window(args) -> int:
     index = Index(args.db)
     path = index.path
     index.close()
-    manage.run(path, args.tab)
+    manage.run(path, args.tab, *([{"text": args.query, "scope": args.scope}] if args.query else []))
     return 0
 
 
