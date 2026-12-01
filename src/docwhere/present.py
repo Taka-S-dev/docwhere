@@ -28,9 +28,13 @@ class EvidenceStep(argparse.Action):
         namespace.steps = steps
 
 
-def show_page(db: Path, build, title: str, options, open_it: bool) -> str:
+def show_page(db: Path, build, title: str, options, open_it: bool, source: str = "files") -> str:
     """Build a result page (``build(in_window)``), save and sign it, and open it in the docwhere
-    window or the browser; returns the saved page's path."""
+    window or the browser; returns the saved page's path. ``source`` is where the answer was
+    looked for ("files" or "wiki"), kept in the history.
+
+    While a page for the window is made, a window already open says what is slow (Office
+    exporting a file); without that it would sit on the last answer as if nothing was asked."""
     from docwhere import window
     from docwhere.opener import start_file
     from docwhere.viewer import EXPORT_NOTICE, save_view
@@ -49,7 +53,7 @@ def show_page(db: Path, build, title: str, options, open_it: bool) -> str:
             print(f"docwhere: the page was not signed, so the window will not run its reader: {e}", file=sys.stderr)
 
     # a page written only for its path is not one the user saw: it stays out of the history
-    out = save_view(db.with_name("views"), page, title, options.answer, sign=sign, listed=open_it)
+    out = save_view(db.with_name("views"), page, title, options.answer, sign=sign, listed=open_it, source=source)
     if not open_it:
         return str(out)
     if not options.browser and window.mode(db) == "window":

@@ -235,7 +235,7 @@ def _show_wiki_view(db: Path, terms: list[str], found: list[dict], pages: dict, 
         db,
         lambda in_window: build_wiki_html(found, pages, terms, options.context, options.quote, options.answer, options.title,
                                           steps=getattr(options, "steps", None)),
-        options.title or " ".join(terms), options, open_it,
+        options.title or " ".join(terms), options, open_it, source="wiki",
     )
 
 

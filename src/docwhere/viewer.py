@@ -474,8 +474,12 @@ def _jpeg_size(data: bytes) -> tuple[int, int]:
     return 0, 0
 
 
-def save_view(folder: Path, page: str, title: str, answer: str, sign=None, listed: bool = True) -> Path:
+HISTORY_SOURCES = {"files": "手元の資料", "wiki": "wiki"}  # where a question's answer was looked for, as the history names it
+
+
+def save_view(folder: Path, page: str, title: str, answer: str, sign=None, listed: bool = True, source: str = "") -> Path:
     """Write ``page`` as a new file in ``folder`` and add it to the history page there.
+    ``source`` (a key of HISTORY_SOURCES) is where the answer was looked for.
 
     ``sign(path)``, when given, signs each page written (see window.sign_page) so the
     docwhere window will run its reader on it; signatures go with their pages when pruned.
@@ -506,14 +510,21 @@ def save_view(folder: Path, page: str, title: str, answer: str, sign=None, liste
     # takes the place of its earlier showing: listed again and again, it pushes the other
     # questions out of the history.
     history = [h for h in history if h.get("title") != title]
-    history.insert(0, {"file": out.name, "title": title, "answer": answer, "when": time.strftime("%Y-%m-%d %H:%M")})
+    entry = {"file": out.name, "title": title, "answer": answer, "when": time.strftime("%Y-%m-%d %H:%M")}
+    if source in HISTORY_SOURCES:
+        entry["source"] = source
+    history.insert(0, entry)
     history = [h for h in history if (folder / Path(h["file"]).name).exists()]
     log.write_text(json.dumps(history, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def shown_source(h: dict) -> str:
+        label = HISTORY_SOURCES.get(h.get("source", ""))
+        return f'・{esc(label)}' if label else ""  # older entries did not keep it
 
     items = "".join(
         f'<li><a href="{esc(Path(h["file"]).name)}"><span class="q">{esc(h["title"])}</span>'
         + (f'<span class="a"><span>{esc(h["answer"])}</span></span>' if h["answer"] else "")
-        + f'<small>{esc(h["when"])}</small></a></li>'
+        + f'<small>{esc(h["when"])}{shown_source(h)}</small></a></li>'
         for h in history
     )
     body = _HISTORY_BODY.format(keep=VIEW_RETENTION["max_keep"], days=VIEW_RETENTION["max_age"] // DAY, items=items)
