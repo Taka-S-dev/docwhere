@@ -231,6 +231,24 @@ def find_section(index, link: Link) -> Found:
     return Found(row, _anchor_at(row, link.anchor), False)
 
 
+def same_name(index, path: str) -> list[str]:
+    """Files in the index with the file name of ``path``, other than ``path`` itself and still
+    there, the newest first: where a document a link names may have gone when its folder was
+    moved or renamed. Only the index is asked about ``path``; the files found are its own."""
+    from docwhere.index import path_key
+
+    own = path_key(path)
+    name = ntpath.basename(own)
+    if not name:
+        return []
+    ending = name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = index.db.execute(
+        "SELECT path, key FROM files WHERE key LIKE ? ESCAPE '\\' AND error IS NULL ORDER BY mtime_ns DESC",
+        ("%" + ending,),
+    ).fetchall()
+    return [r["path"] for r in rows if r["key"] != own and ntpath.basename(r["key"]) == name and Path(r["path"]).is_file()]
+
+
 _COLUMNS = "c.id, c.title, c.crumb, c.body, c.anchors, f.path FROM chunks c JOIN files f ON f.id = c.file_id"
 
 
@@ -404,3 +422,11 @@ def message_box(text: str, title: str) -> None:
 
     MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST = 0x30, 0x10000, 0x40000
     ctypes.windll.user32.MessageBoxW(None, text, title, MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST)
+
+
+def ask(text: str, title: str) -> bool:
+    """A Windows question with Yes and No; True for Yes."""
+    import ctypes
+
+    MB_YESNO, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, IDYES = 0x4, 0x20, 0x10000, 0x40000, 6
+    return ctypes.windll.user32.MessageBoxW(None, text, title, MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) == IDYES

@@ -934,7 +934,13 @@ def _open_link(args) -> int:
         if not db.is_file():
             raise links.NotIndexed("インデックスがまだないので、リンクを開けません")
         index = Index(db)
-        hit = links.hit_for(links.find_section(index, link), link)
+        try:
+            found = links.find_section(index, link)
+        except links.NotIndexed as e:
+            found, link = _moved(index, link, e, quiet, window_title(db))
+            if found is None:
+                return 2
+        hit = links.hit_for(found, link)
         where = hit["location"] or (hit["crumb"] or hit["title"]).split(" > ")[-1]
         options = argparse.Namespace(
             pages=0, quote=[link.quote] if link.quote else [], steps=[("quote", link.quote, "")] if link.quote else [],
@@ -961,6 +967,33 @@ def _open_link(args) -> int:
         else:
             print(f"docwhere: {said}", file=sys.stderr)
         return 2
+
+
+def _moved(index: Index, link, error: Exception, quiet: bool, title: str) -> tuple:
+    """A link to a file the index no longer holds there (its folder moved or was renamed, or
+    was never added): offer the file of the same name the index has, or the index window to add
+    the folder. Returns the section found and the link it was found by; (None, link) when
+    nothing is to be opened, which has been said."""
+    from docwhere import links
+
+    others = links.same_name(index, link.path)
+    if others:
+        more = f"（ほか {len(others) - 1} か所）" if len(others) > 1 else ""
+        where = f"同じ名前の資料がインデックスにあります: {Path(others[0]).parent}{more}"
+        if not quiet:
+            print(f"docwhere: {error}\n{where}", file=sys.stderr)
+            return None, link
+        if not links.ask(f"{error}\n\n{where}。そちらで開きますか？", title):
+            return None, link
+        link = dataclasses.replace(link, path=others[0])
+        return links.find_section(index, link), link
+    if not quiet:
+        print(f"docwhere: {error}\nフォルダを追加・更新してからもう一度開いてください", file=sys.stderr)
+    elif links.ask(f"{error}\n\nフォルダを追加・更新してからもう一度押してください。インデックスの窓を開きますか？", title):
+        from docwhere import manage
+
+        manage.open_manager(index.path, "folders")
+    return None, link
 
 
 def cmd_view(args) -> int:
