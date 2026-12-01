@@ -71,6 +71,17 @@ def set_title(db: Path, value: str) -> None:
     save_settings(db, title=value.strip() or DEFAULT_TITLE)
 
 
+# How a new answer is made seen: the window comes up over the others without taking the keys
+# (what is typed goes on into the program it was typed in), comes up and takes the keys, or
+# stays where it is and only blinks in the taskbar.
+ARRIVAL_MODES = ("show", "focus", "flash")
+
+
+def arrival(db: Path) -> str:
+    value = load_settings(db).get("arrival")
+    return value if value in ARRIVAL_MODES else "show"
+
+
 def pdf_app(db: Path) -> dict:
     """{"command": [program, arg, ...]} as set with ``viewer pdf``, or {} for the default."""
     setting = load_settings(db).get("pdf_app") or {}
@@ -257,6 +268,7 @@ def settings_values(db: Path) -> dict:
         "cite_path": cite_mode(db),
         "count_pictures": count_pictures(db),
         "doc_reader": "fast" if read_without_office(db) else "office",
+        "arrival": arrival(db),
     }
 
 
@@ -273,6 +285,8 @@ def save_settings_values(db: Path, values: dict) -> None:
         save_settings(db, count_pictures=bool(values["count_pictures"]))
     if values.get("doc_reader") in ("fast", "office"):
         save_settings(db, doc_reader=values["doc_reader"])
+    if values.get("arrival") in ARRIVAL_MODES:
+        save_settings(db, arrival=values["arrival"])
 
 
 def try_pdf_app(pdf: str, page: int, program: str, args: str) -> str:
@@ -852,16 +866,63 @@ def placement(hwnd: int) -> dict:
     minimized, so un-maximizing next time returns to the size the user chose, not the screen.
     Its coordinates are workspace-relative, which matches where pywebview places the window
     on a monitor without a taskbar on the left or top; the small offset otherwise is harmless.
+
+    ``rect`` keeps that rectangle as Windows gave it, for ``restore_placement``: pywebview
+    scales a logical position by the scale of the monitor the window is made on, which with two
+    monitors at different scales is not always the one it was saved on.
     """
     import win32con
     import win32gui
 
-    _, show, _, _, (left, top, right, bottom) = win32gui.GetWindowPlacement(hwnd)
+    flags, show, _, _, (left, top, right, bottom) = win32gui.GetWindowPlacement(hwnd)
     # Windows gives physical pixels; pywebview takes the size and position in logical ones and
     # scales them itself, so a window saved at 150% grew by half at every start
     scale = _scale_of(hwnd)
+    minimized = show in (win32con.SW_SHOWMINIMIZED, win32con.SW_MINIMIZE, win32con.SW_SHOWMINNOACTIVE)
+    # closed while minimized: whether it comes back maximized is in the flags, not in ``show``
+    maximized = show == win32con.SW_SHOWMAXIMIZED or (minimized and bool(flags & win32con.WPF_RESTORETOMAXIMIZED))
     return {"width": round((right - left) / scale), "height": round((bottom - top) / scale),
-            "x": round(left / scale), "y": round(top / scale), "maximized": show == win32con.SW_SHOWMAXIMIZED}
+            "x": round(left / scale), "y": round(top / scale), "maximized": maximized,
+            "rect": [left, top, right, bottom]}
+
+
+def saved_rect(geometry: dict) -> tuple | None:
+    """The rectangle ``placement`` saved, when there is one and its title bar lands on a monitor
+    that is still connected; else None."""
+    rect = geometry.get("rect")
+    if not (isinstance(rect, list) and len(rect) == 4 and all(type(v) is int for v in rect)):
+        return None
+    left, top, right, bottom = rect
+    if right - left < 100 or bottom - top < 100:
+        return None
+    try:
+        import win32api
+        import win32con
+
+        if win32api.MonitorFromPoint((left + 40, top + 15), win32con.MONITOR_DEFAULTTONULL):
+            return (left, top, right, bottom)
+    except Exception:
+        pass
+    return None
+
+
+def restore_placement(geometry: dict) -> bool:
+    """Put the window back on the rectangle ``placement`` saved, maximized again if it was.
+    Windows takes back the pixels it gave, so this holds on any monitor at any scale. False
+    when there is no such rectangle or no window."""
+    import win32con
+    import win32gui
+
+    rect = saved_rect(geometry)
+    if rect is None or (hwnd := own_window()) is None:
+        return False
+    show = win32con.SW_SHOWMAXIMIZED if geometry.get("maximized") else win32con.SW_SHOWNOACTIVATE
+    try:
+        win32gui.SetWindowPlacement(hwnd, (0, show, (-1, -1), (-1, -1), rect))
+    except Exception as e:
+        _log.info("could not put the window back where it was: %s", e)
+        return False
+    return True
 
 
 def _scale_of(hwnd: int | None = None) -> float:
@@ -956,6 +1017,79 @@ def bring_to_front(pinned: bool) -> None:
             win32process.AttachThreadInput(ours, theirs, False)
 
 
+FLASHES = 3  # blinks of the taskbar button when the window also comes up
+
+
+def flash(hwnd: int, until_seen: bool) -> None:
+    """Blink the window's taskbar button: a few times, or ``until_seen`` (until the window is
+    switched to), the way Windows marks a program that wants attention."""
+    import win32con
+    import win32gui
+
+    if until_seen:
+        win32gui.FlashWindowEx(hwnd, win32con.FLASHW_ALL | win32con.FLASHW_TIMERNOFG, 0, 0)
+    else:
+        win32gui.FlashWindowEx(hwnd, win32con.FLASHW_TRAY, FLASHES, 0)
+
+
+def announce(how: str, pinned: bool) -> None:
+    """Make a new answer seen as the setting ``how`` says (see ARRIVAL_MODES).
+
+    "show" brings the window up over the others without activating it, so the keys still go
+    to the program they were being typed in: a ``c`` or an ``n`` meant for a chat would
+    otherwise copy or move in the reading view. A minimized window is shown again the same
+    way, maximized if it was. "flash" leaves the window where it is; "focus" is ``bring_to_front``.
+    """
+    import ctypes
+
+    import win32con
+    import win32gui
+
+    if how == "focus":
+        bring_to_front(pinned)
+        return
+    if (hwnd := own_window()) is None:
+        return
+    if how == "show":
+        if win32gui.IsIconic(hwnd):
+            # back to maximized when it was maximized before, and not activated
+            ctypes.windll.user32.ShowWindowAsync(hwnd, win32con.SW_SHOWNOACTIVATE)
+        _set_topmost(True)  # over the others for a moment, without activation; see bring_to_front
+        time.sleep(0.2)
+        _set_topmost(pinned)
+    if win32gui.GetForegroundWindow() != hwnd:
+        flash(hwnd, until_seen=how == "flash")
+
+
+def give_back(previous: int, pinned: bool) -> None:
+    """Hand the keys back to ``previous`` (the window that had them before this window first
+    opened) and keep this one in view above it. A new window is activated as it is shown; with
+    the "show" and "flash" settings the user goes on typing where they were."""
+    import win32gui
+
+    if (hwnd := own_window()) is None or not previous or previous == hwnd:
+        return
+    try:
+        if not (win32gui.IsWindow(previous) and win32gui.GetForegroundWindow() == hwnd):
+            return
+        win32gui.SetForegroundWindow(previous)  # the foreground window may hand the foreground on
+    except Exception as e:
+        _log.info("could not hand the keys back: %s", e)
+        return
+    _set_topmost(True)
+    time.sleep(0.2)
+    _set_topmost(pinned)
+
+
+def _foreground() -> int:
+    try:
+        import win32gui
+
+        return win32gui.GetForegroundWindow() or 0
+    except Exception:
+        return 0
+
+
 def allow_foreground() -> None:
     """Let the viewer process take the focus. Called by the sender, which runs in the terminal
     the user is working in and so may grant it; harmless when it may not."""
@@ -997,6 +1131,24 @@ def fresh_storage(db: Path, name: str = "webview") -> Path:
     return folder
 
 
+MAX_NOTICE = 300
+# Said in the toast of the page on screen, which every docwhere page has; set as text only.
+NOTICE_JS = """(() => {
+  const box = document.getElementById("toast");
+  if (!box) return;
+  const text = document.createElement("span");
+  text.textContent = MESSAGE;
+  box.classList.remove("sticky");
+  box.replaceChildren(text);
+  box.hidden = false;
+})();"""
+
+
+def notify(db: Path, text: str) -> bool:
+    """Say ``text`` in the window, if one is running, while the page it waits for is made."""
+    return private(db.parent) and send(db, {"notice": str(text)[:MAX_NOTICE]})
+
+
 def run(db: Path, page: Path) -> None:
     """Open the window on ``page`` and serve later pages handed over the pipe until it closes."""
     import webview
@@ -1015,13 +1167,17 @@ def run(db: Path, page: Path) -> None:
     setup_log(db)
     _log.info("window started on %s", page.name)
     settings = load_settings(db)
-    geometry = usable_geometry(settings.get("window") or {})
+    saved = settings.get("window") if isinstance(settings.get("window"), dict) else {}
+    geometry = usable_geometry(saved)
+    # put back exactly once shown (see restore_placement), and maximized only then, on its own monitor
+    exact = saved_rect(saved) is not None
+    previous = _foreground()  # where the user is typing: the window must not keep the keys from it
     api = Api(db)
     api._pinned = bool(settings.get("pinned"))
     window = webview.create_window(
         title(db), url=page.resolve().as_uri(), js_api=api,
         width=geometry.get("width", DEFAULT_SIZE[0]), height=geometry.get("height", DEFAULT_SIZE[1]),
-        x=geometry.get("x"), y=geometry.get("y"), maximized=bool(geometry.get("maximized")),
+        x=geometry.get("x"), y=geometry.get("y"), maximized=bool(geometry.get("maximized")) and not exact,
         on_top=api._pinned, min_size=(640, 480), text_select=True,
     )
     api._window = window
@@ -1075,27 +1231,54 @@ def run(db: Path, page: Path) -> None:
             except Exception:
                 _log.exception("handling a page failed")
 
+    def come_up() -> None:
+        try:
+            announce(arrival(db), api._pinned)
+        except Exception:
+            _log.exception("raising the window failed")
+
     def handle(conn) -> None:
         target = None
+        notice = None
         try:
             message = unpack(conn.recv_bytes(MAX_MESSAGE))
-            target = Path(str(message.get("page", ""))) if isinstance(message, dict) else None
+            target = Path(str(message["page"])) if message.get("page") else None
+            notice = str(message["notice"])[:MAX_NOTICE] if message.get("notice") else None
             # answer first: the sender (a docwhere view in the terminal) must not wait on the page load
             conn.send_bytes(b"ok")
         finally:
             conn.close()
+        if notice:
+            # a slow page is on its way (Office exporting a file): said at once on the page showing,
+            # and only on a docwhere page
+            if api._trusted:
+                come_up()
+                window.evaluate_js(NOTICE_JS.replace("MESSAGE", json.dumps(notice, ensure_ascii=False)))
+            return
         if target is None or target.resolve().parent != views or target.suffix != ".html":
             return
         _log.info("showing %s", target.name)
-        try:
-            bring_to_front(api._pinned)  # before loading, so the window comes up even if the load is slow
-        except Exception:
-            _log.exception("raising the window failed")
+        come_up()  # before loading, so the window comes up even if the load is slow
         window.load_url(target.resolve().as_uri())
+
+    def first_shown() -> None:
+        try:
+            if exact:
+                restore_placement(saved)
+            how = arrival(db)
+            if how == "focus":
+                bring_to_front(api._pinned)  # started behind the terminal
+                return
+            time.sleep(0.3)  # the window takes the keys as it is shown, and again as its page takes the focus
+            give_back(previous, api._pinned)
+            if (hwnd := own_window()) is not None:
+                flash(hwnd, until_seen=how == "flash")
+        except Exception:
+            _log.exception("showing the window failed")
 
     window.events.before_load += distrust
     window.events.loaded += inject
-    window.events.shown += lambda: bring_to_front(api._pinned)  # started behind the terminal
+    window.events.shown += first_shown
     window.events.closing += remember
     window.events.moved += remember_soon
     window.events.resized += remember_soon

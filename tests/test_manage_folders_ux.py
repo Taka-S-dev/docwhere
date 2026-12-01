@@ -131,7 +131,7 @@ def test_the_custom_pdf_fields_are_a_fieldset_turned_off_on_auto():
 def test_every_setting_says_when_it_takes_effect():
     settings = BODY.split('<dialog id="settings"')[1]
     whens = settings.count('<small class="when">')
-    assert whens == 7  # the PDF app, the name, the caption, the source, .doc, pictures, the viewer
+    assert whens == 8  # the PDF app, the name, the caption, the source, .doc, pictures, the viewer, a new answer
     for said in ("反映: すぐ", "反映: 次の読み込みから", "反映: 次に開く読み取り画面から"):
         assert said in settings
 
@@ -471,3 +471,8 @@ def test_the_window_offers_buttons_where_it_named_commands(api, db, folder):
     some, every = api.unreadable(str(folder)), api.unreadable(str(folder), True)
     assert some["count"] == every["count"] == manage.MAX_UNREADABLE + 3
     assert len(some["files"]) == manage.MAX_UNREADABLE and len(every["files"]) == manage.MAX_UNREADABLE + 3
+
+
+def test_the_arrival_setting_is_saved_with_the_others():
+    values = _between(JS, "const settingsValues = () => {", "};")
+    assert 'arrival: $("input[name=arrival]:checked", settingsForm).value' in values

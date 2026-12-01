@@ -159,6 +159,9 @@ def webview(monkeypatch):
     monkeypatch.setitem(sys.modules, "webview", fake)
     monkeypatch.setattr(window, "setup_log", lambda db: None)  # no log file handler left behind
     monkeypatch.setattr(window, "bring_to_front", lambda pinned: None)
+    monkeypatch.setattr(window, "announce", lambda how, pinned: made.setdefault("announced", []).append((how, pinned)))
+    monkeypatch.setattr(window, "give_back", lambda previous, pinned: made.setdefault("given_back", []).append(previous))
+    monkeypatch.setattr(window, "_foreground", lambda: 4242)
     monkeypatch.setattr(window, "usable_geometry", lambda geometry: geometry)
     return made
 
@@ -393,7 +396,7 @@ def test_a_maximized_window_is_saved_with_its_restored_size(monkeypatch):
     fake = types.SimpleNamespace(GetWindowPlacement=lambda hwnd: (0, win32con.SW_SHOWMAXIMIZED, None, None, (0, 0, 1280, 900)))
     monkeypatch.setitem(sys.modules, "win32gui", fake)
     monkeypatch.setattr(window, "_scale_of", lambda hwnd=None: 1.0)
-    assert window.placement(5) == {"width": 1280, "height": 900, "x": 0, "y": 0, "maximized": True}
+    assert window.placement(5) == {"width": 1280, "height": 900, "x": 0, "y": 0, "maximized": True, "rect": [0, 0, 1280, 900]}
 
 
 def test_a_saved_size_without_a_position_is_used_as_it_is(monkeypatch):
@@ -504,3 +507,90 @@ def test_bridge_problems_go_to_a_small_log_next_to_the_index(tmp_path):
         for extra in window._log.handlers[len(before):]:
             extra.close()
             window._log.removeHandler(extra)
+
+
+# ---- a new answer, and the window's first showing ------------------------------------------------
+
+
+def test_a_later_page_comes_up_as_the_setting_says_before_it_loads(tmp_path, webview):
+    db = tmp_path / "index.db"
+    views = tmp_path / "views"
+    later = _page(views, "20260102-000000.html")
+    save_settings(db, arrival="flash", pinned=True)
+    seen = []
+
+    def scenario(w):
+        window.send(db, {"page": str(later)})
+        assert _until(lambda: w.loaded)
+        seen.append(list(webview["announced"]))
+        w.events.closing.fire()
+
+    webview["scenario"] = scenario
+    window.run(db, _page(views))
+    assert seen == [[("flash", True)]]
+
+
+def test_a_slow_page_is_announced_on_the_page_showing(tmp_path, webview):
+    db = tmp_path / "index.db"
+    views = tmp_path / "views"
+    first = _page(views)
+    window.sign_page(db, first)
+
+    def scenario(w):
+        w.events.loaded.fire()
+        window.send(db, {"notice": "Word を PDF にしています…（2 件中 1 件）</script>"})
+        assert _until(lambda: len(w.scripts) == 2)
+        w.events.closing.fire()
+
+    webview["scenario"] = scenario
+    window.run(db, first)
+    w = webview["window"]
+    said = w.scripts[1]
+    assert said.startswith("(() => {") and '"Word を PDF にしています…（2 件中 1 件）</script>"' in said
+    assert "textContent" in said and "innerHTML" not in said  # set as text, never as markup
+    assert w.loaded == [] and webview["announced"] == [("show", False)]  # shown, but the page is still the old one
+
+
+def test_the_first_window_hands_the_keys_back_and_goes_back_where_it_was(tmp_path, webview, monkeypatch):
+    db = tmp_path / "index.db"
+    saved = {"width": 1000, "height": 700, "x": 120, "y": 80, "maximized": True, "rect": [180, 120, 1680, 1170]}
+    save_settings(db, window=saved)
+    restored, flashed = [], []
+    monkeypatch.setattr(window, "saved_rect", lambda geometry: tuple(geometry["rect"]) if geometry.get("rect") else None)
+    monkeypatch.setattr(window, "restore_placement", lambda geometry: restored.append(geometry) or True)
+    monkeypatch.setattr(window, "own_window", lambda: 77)
+    monkeypatch.setattr(window, "flash", lambda hwnd, until_seen: flashed.append((hwnd, until_seen)))
+    monkeypatch.setattr(window.time, "sleep", lambda s: None)
+    webview["scenario"] = lambda w: w.events.shown.fire()
+    window.run(db, _page(tmp_path / "views"))
+    # made at its place but not maximized there: maximized once put back, on the monitor it was on
+    assert webview["window"].options["maximized"] is False
+    assert restored == [saved] and webview["given_back"] == [4242] and flashed == [(77, False)]
+
+
+def test_with_focus_chosen_the_first_window_keeps_the_keys(tmp_path, webview, monkeypatch):
+    db = tmp_path / "index.db"
+    save_settings(db, arrival="focus", window={"width": 1000, "height": 700, "maximized": True})
+    raised = []
+    monkeypatch.setattr(window, "bring_to_front", lambda pinned: raised.append(pinned))
+    webview["scenario"] = lambda w: w.events.shown.fire()
+    window.run(db, _page(tmp_path / "views"))
+    assert raised == [False] and "given_back" not in webview
+    assert webview["window"].options["maximized"] is True  # saved by an older version: maximized as before
+
+
+def test_no_notice_is_said_on_a_page_docwhere_did_not_sign(tmp_path, webview):
+    db = tmp_path / "index.db"
+    views = tmp_path / "views"
+    later = _page(views, "20260102-000000.html")
+
+    def scenario(w):
+        w.events.loaded.fire()  # unsigned: not trusted
+        window.send(db, {"notice": "Word を PDF にしています…"})
+        window.send(db, {"page": str(later)})  # handled after the notice
+        assert _until(lambda: w.loaded)
+        w.events.closing.fire()
+
+    webview["scenario"] = scenario
+    window.run(db, _page(views))
+    assert webview["window"].scripts == [] and webview["announced"] == [("show", False)]  # only the page came up

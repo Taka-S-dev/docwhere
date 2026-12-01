@@ -2152,6 +2152,7 @@ APP_JS = r"""(() => {
   "use strict";
   if (window.__docwhere) return;
   window.__docwhere = true;
+  const loadedAt = Date.now();
   const all = (sel, root = document) => Array.from(root.querySelectorAll(sel));
   const toastBox = document.getElementById("toast");
   let toastTimer = 0;
@@ -2790,6 +2791,12 @@ APP_JS = r"""(() => {
         <label><input type="radio" name="viewer" value="window"> このウィンドウ</label>
         <label><input type="radio" name="viewer" value="browser"> ブラウザ</label>
       </fieldset>
+      <fieldset>
+        <legend>新しい回答が届いたとき</legend>
+        <label><input type="radio" name="arrival" value="show"> 前に出す（入力は奪わない）</label>
+        <label><input type="radio" name="arrival" value="focus"> 前に出して入力も移す</label>
+        <label><input type="radio" name="arrival" value="flash"> 点滅だけ</label>
+      </fieldset>
       <p class="error" role="alert" hidden></p>
       <div class="buttons"><button value="cancel">キャンセル</button><button type="button" class="primary" data-save>保存</button></div>
     </form>`;
@@ -2820,6 +2827,7 @@ APP_JS = r"""(() => {
     field("caption").checked = current.copy_caption !== false;
     form.querySelector(`input[name=cite][value=${["name", "root", "full"].includes(current.cite_path) ? current.cite_path : "root"}]`).checked = true;
     form.querySelector(`input[name=viewer][value=${current.viewer}]`).checked = true;
+    form.querySelector(`input[name=arrival][value=${["show", "focus", "flash"].includes(current.arrival) ? current.arrival : "show"}]`).checked = true;
     setMode(current.pdf_program ? "custom" : "auto");
     const showError = (e) => { error.textContent = (e && e.message) || String(e); error.hidden = false; };
 
@@ -2853,6 +2861,7 @@ APP_JS = r"""(() => {
           viewer: form.querySelector("input[name=viewer]:checked").value,
           copy_caption: field("caption").checked,
           cite_path: form.querySelector("input[name=cite]:checked").value,
+          arrival: form.querySelector("input[name=arrival]:checked").value,
         });
         dialog.close();
         toast("設定を保存しました");
@@ -2876,6 +2885,8 @@ APP_JS = r"""(() => {
     }
     if (event.target.closest("input, textarea, select, [contenteditable]") || event.altKey || event.ctrlKey || event.metaKey) return;
     if (document.querySelector("dialog[open]")) return;  // the outline or the settings: their own keys
+    // just arrived: a key typed for another program as the page came up is not meant for it
+    if (Date.now() - loadedAt < 1000 && ["n", "p", "c", "0", "Backspace"].includes(event.key)) return;
     if (event.key === "Escape" && toastBox && !toastBox.hidden) { hideToast(); return; }
     if (event.key === "?") { event.preventDefault(); showKeys(); return; }
     if (event.key === "n" || event.key === "p") { event.preventDefault(); stepEvidence(event.key === "n" ? 1 : -1); return; }

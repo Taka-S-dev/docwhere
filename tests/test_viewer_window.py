@@ -53,7 +53,8 @@ def test_the_window_is_saved_in_the_pixels_it_is_opened_in(monkeypatch):
     monkeypatch.setitem(__import__("sys").modules, "win32gui", fake)
     monkeypatch.setattr(window, "_scale_of", lambda hwnd=None: 1.5)
     # physical pixels at 150% back to the logical ones pywebview scales up again
-    assert window.placement(1) == {"width": 1000, "height": 800, "x": 100, "y": 200, "maximized": False}
+    assert window.placement(1) == {"width": 1000, "height": 800, "x": 100, "y": 200, "maximized": False,
+                                   "rect": [150, 300, 1650, 1500]}  # and as Windows gave them, to give back
 
 
 def test_long_quotes_reach_the_page_renderer_whole():

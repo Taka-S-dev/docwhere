@@ -1821,13 +1821,16 @@ def run(db: Path, tab: str = "folders", query: dict | None = None) -> None:
     log.info("index window started")
     win32_errors = (OSError, pywintypes.error)
 
-    geometry = viewer_window.usable_geometry(load_settings(db).get("manage_window") or {})
+    saved = load_settings(db).get("manage_window")
+    saved = saved if isinstance(saved, dict) else {}
+    geometry = viewer_window.usable_geometry(saved)
+    exact = viewer_window.saved_rect(saved) is not None  # see viewer_window.restore_placement
     api = ManageApi(db)
     api._tab = tab if tab in TAB_TITLES else "folders"
     win = webview.create_window(
         f"{viewer_window.title(db)} - {TAB_TITLES.get(tab, TAB_TITLES['folders'])}", url=page.as_uri() + (f"#{tab}" if tab in TABS[1:] else ""), js_api=api,
         width=geometry.get("width", DEFAULT_SIZE[0]), height=geometry.get("height", DEFAULT_SIZE[1]),
-        x=geometry.get("x"), y=geometry.get("y"), maximized=bool(geometry.get("maximized")),
+        x=geometry.get("x"), y=geometry.get("y"), maximized=bool(geometry.get("maximized")) and not exact,
         min_size=(720, 520), text_select=True,
     )
     api._window = win
@@ -1944,6 +1947,8 @@ def run(db: Path, tab: str = "folders", query: dict | None = None) -> None:
 
     win.events.before_load += distrust
     win.events.loaded += inject
+    if exact:
+        win.events.shown += lambda: viewer_window.restore_placement(saved)
     win.events.shown += lambda: viewer_window.bring_to_front(False)
     win.events.closing += on_closing
     threading.Thread(target=serve, daemon=True).start()
@@ -2196,6 +2201,12 @@ BODY = """<div class="wrap" id="app">
     <legend>読み取り画面の開き方 <small class="when">反映: 次に開く読み取り画面から</small></legend>
     <label class="choice"><input type="radio" name="viewer" value="window"> 専用のウィンドウ</label>
     <label class="choice"><input type="radio" name="viewer" value="browser"> ブラウザ</label>
+  </fieldset>
+  <fieldset>
+    <legend>新しい回答が届いたとき <small class="when">反映: 次の回答から</small></legend>
+    <label class="choice"><input type="radio" name="arrival" value="show"> 前に出す（入力は奪わない）</label>
+    <label class="choice"><input type="radio" name="arrival" value="focus"> 前に出して入力も移す</label>
+    <label class="choice"><input type="radio" name="arrival" value="flash"> 点滅だけ</label>
   </fieldset>
   <p class="error" id="settings-error" role="alert" hidden></p>
   <div class="buttons"><button type="button" class="btn" id="settings-cancel">やめる</button><button type="submit" class="btn primary" id="settings-save">保存</button></div>
@@ -3025,6 +3036,7 @@ MANAGE_JS = r"""(() => {
       pdf_args: auto ? "" : field("args").value,
       title: field("title").value,
       viewer: $("input[name=viewer]:checked", settingsForm).value,
+      arrival: $("input[name=arrival]:checked", settingsForm).value,
       copy_caption: field("caption").checked,
       cite_path: $("input[name=cite]:checked", settingsForm).value,
       count_pictures: field("pictures").checked,
@@ -3041,6 +3053,7 @@ MANAGE_JS = r"""(() => {
     field("docfast").checked = current.doc_reader === "fast";
     $(`input[name=cite][value=${CITE_MODES.includes(current.cite_path) ? current.cite_path : "root"}]`, settingsForm).checked = true;
     $(`input[name=viewer][value=${current.viewer === "browser" ? "browser" : "window"}]`, settingsForm).checked = true;
+    $(`input[name=arrival][value=${["show", "focus", "flash"].includes(current.arrival) ? current.arrival : "show"}]`, settingsForm).checked = true;
     pdfMode(current.pdf_program ? "custom" : "auto");
     settingsError.hidden = true;
     $("#settings-tried").hidden = true;
