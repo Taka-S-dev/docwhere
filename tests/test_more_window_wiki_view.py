@@ -40,7 +40,9 @@ def test_a_quote_that_goes_on_otherwise_is_shown_beside_the_page_text_and_not_as
     page, _ = _build([_page()], ["焼く"], quotes=["強力粉と水を混ぜる。塩をひとつまみ加える。そのあと一晩冷凍する。"],
                      answer="冷凍する")
     assert "途中まで一致" in page
-    assert "data-cite=" not in _answer(page)  # nothing offered for copying as a citation
+    # copied, it says it departs from the page
+    assert 'data-cite="「強力粉と水を混ぜる。塩をひとつまみ加える。そのあと一晩冷凍する。」（社内 wiki「食パンの作り方」' in _answer(page)
+    assert "資料の文と途中まで一致）" in _answer(page)
     assert "一晩冷凍する" in _answer(page)
 
 

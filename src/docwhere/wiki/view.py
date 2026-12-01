@@ -19,8 +19,10 @@ from docwhere.viewer import (
     STATUS,
     STYLE,
     _markdown,
+    PARTIAL_NOTE,
     _note_html,
     answer_section,
+    cite_ops,
     divergence,
     esc,
     evidence_attrs,
@@ -142,12 +144,14 @@ def _open_controls(url: str) -> str:
             f'<a class="open-wiki" data-static href="{esc(url)}" target="_blank" rel="noopener noreferrer">wiki で開く</a>')
 
 
-def _citation(ev: dict) -> str:
+def _citation(ev: dict, note: str = "") -> str:
     hit = ev["hit"]
     where = [f"社内 wiki「{hit['title']}」"]
     section = ev["section"].split(" > ", 1)[1] if " > " in ev["section"] else ""
     if section:
         where.append(section)
+    if note:
+        where.append(note)
     return f"「{ev['quote']}」（{'、'.join(where)}）"
 
 
@@ -163,10 +167,11 @@ def _answer(answer: str, evidence: list[dict], title: str = "") -> str:
         lead = _note_html(ev, step) if flow else ""
         head = f"{number_html(ev)}{status_badge(ev)}"
         if hit is None:
-            items.append(f'<div class="evidence st-none"{evidence_attrs(ev, "")}><p class="source">{head}</p>'
+            entry = f"「{ev['quote']}」（資料に見つかりません）"
+            items.append(f'<div class="evidence st-none"{evidence_attrs(ev, "")}><p class="source">{head}{cite_ops(entry)}</p>'
                          f'<div>{lead}<p class="missing">読んだページの中で位置を特定できませんでした。</p>'
                          f'<blockquote>{esc(ev["quote"])}</blockquote></div></div>')
-            cited.append(f"「{ev['quote']}」（資料に見つかりません）")
+            cited.append(entry)
             continue
         section = ev["section"].split(" > ", 1)[1] if " > " in ev["section"] else ""
         parts = [f'<span class="file">{esc(hit["title"])}</span>']
@@ -174,16 +179,20 @@ def _answer(answer: str, evidence: list[dict], title: str = "") -> str:
             parts.append(f'<a href="#{ev["target"]}">{esc(section)}</a>')
         attrs = evidence_attrs(ev, "、".join(p for p in (f"社内 wiki「{hit['title']}」", section) if p))
         cls = STATUS[status_of(ev)][0]
+        url = _url(hit, ev["fragment"])
+        # a bracket or space in the address would end the Markdown link early
+        link = f" [wiki で開く]({url.replace(' ', '%20').replace('(', '%28').replace(')', '%29')})"
         if ev["match"] == "partial":
-            source = f'<p class="source">{head}{"".join(parts)}{_open_controls(_url(hit, ev["fragment"]))}</p>'
+            entry = _citation(ev, PARTIAL_NOTE)
+            source = f'<p class="source">{head}{"".join(parts)}{_open_controls(url)}{cite_ops(entry, entry + link)}</p>'
             items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{partial_html(ev)}</div></div>')
-            cited.append(f"{_citation(ev)}（途中まで一致）")
+            cited.append(entry + link)
             continue
-        button = f'<button type="button" class="cite" data-live hidden data-cite="{esc(_citation(ev))}">引用をコピー</button>'
-        source = f'<p class="source">{head}{"".join(parts)}{_open_controls(_url(hit, ev["fragment"]))}{button}</p>'
+        entry = _citation(ev)
+        source = f'<p class="source">{head}{"".join(parts)}{_open_controls(url)}{cite_ops(entry, entry + link)}</p>'
         shown = f'<a class="quote" href="#{ev["target"]}"><blockquote>{esc(ev["quote"])}</blockquote></a>'
         items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{shown}</div></div>')
-        cited.append(_citation(ev))
+        cited.append(entry + link)
     text = answer or evidence[0]["quote"]
     return answer_section(text, evidence, items, flow and bool(answer), is_answer=bool(answer),
                           markdown=_markdown(title, answer, cited))

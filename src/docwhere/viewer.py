@@ -1324,12 +1324,29 @@ def status_badge(ev: dict) -> str:
 
 
 def number_html(ev: dict, cls: str = "ev-no") -> str:
-    """The piece's number: a link to where it is framed on its page, when it is shown."""
+    """The piece's number: a link to where it is framed on its page, when it is shown. A screen
+    reader hears what the number stands for, not only the digit."""
     no, tip = ev.get("no") or 0, esc(ev["quote"])
-    cls = f"{cls} st-{STATUS[status_of(ev)][0]}"
+    cls_name, said = STATUS[status_of(ev)]
+    cls = f"{cls} st-{cls_name}"
     if ev.get("target"):
-        return f'<a class="{cls}" href="#{ev["target"]}" title="{tip}" data-ev="{no}">{no}</a>'
-    return f'<span class="{cls}" title="{tip}" data-ev="{no}">{no}</span>'
+        return (f'<a class="{cls}" href="#{ev["target"]}" title="{tip}" data-ev="{no}"'
+                f' aria-label="根拠 {no}（{said}）へ移動">{no}</a>')
+    return f'<span class="{cls}" title="{tip}" data-ev="{no}" aria-label="根拠 {no}（{said}）">{no}</span>'
+
+
+PARTIAL_NOTE = "資料の文と途中まで一致"  # said with a quote copied that departs from the document
+
+
+def cite_ops(text: str, markdown: str = "") -> str:
+    """The buttons (window only) that copy one piece of evidence with its source; with
+    ``markdown`` a second choice copies it as Markdown with a link that opens it again."""
+    more = ""
+    if markdown and markdown != text:
+        more = (f'<button type="button" class="cite-more" data-cite-md="{esc(markdown)}" aria-haspopup="menu"'
+                ' aria-expanded="false" aria-label="コピーの形式を選ぶ" title="リンクつき（Markdown）でもコピーできます">▾</button>')
+    return (f'<span class="cite-ops" data-live hidden><button type="button" class="cite" data-cite="{esc(text)}"'
+            f' title="引用と出典（ファイル・節・ページ）をコピーします">根拠をコピー（出典つき）</button>{more}</span>')
 
 
 def diffed_html(parts: tuple) -> str:
@@ -1385,13 +1402,14 @@ def _answer_html(answer: str, evidence: list[dict], excerpts=None, cite: tuple =
         head = f'{number_html(ev)}{status_badge(ev)}'
         if hit is None:
             what = "図" if ev.get("kind") == "figure" else "位置"
+            entry = f"「{ev['quote']}」（資料に見つかりません）"
             items.append(
-                f'<div class="evidence st-none"{evidence_attrs(ev, "")}><p class="source">{head}</p>'
+                f'<div class="evidence st-none"{evidence_attrs(ev, "")}><p class="source">{head}{cite_ops(entry)}</p>'
                 f'<div>{lead}<p class="missing">資料の中で{what}を特定できませんでした。'
                 f'{"" if what == "図" else "引用が原文と違っている可能性があります。"}</p>'
                 f'<blockquote>{esc(ev["quote"])}</blockquote></div></div>'
             )
-            cited.append(f"「{ev['quote']}」（資料に見つかりません）")
+            cited.append(entry)
             continue
         at_page = {**hit, "anchor": {**hit["anchor"], "page": ev["page"]}} if ev["page"] else hit
         parts = [_place(hit["path"])]
@@ -1404,15 +1422,16 @@ def _answer_html(answer: str, evidence: list[dict], excerpts=None, cite: tuple =
         citation = _citation(hit, ev, *cite)
         cls = STATUS[status_of(ev)][0]
         attrs = evidence_attrs(ev, _where_text(hit, ev))
+        link = _md_link(hit, ev, title)
         if ev["match"] == "partial":
-            source = f'<p class="source">{head}{"".join(parts)}{_open_link(at_page, excerpts)}</p>'
+            entry = _citation(hit, ev, *cite, note=PARTIAL_NOTE)
+            source = f'<p class="source">{head}{"".join(parts)}{_open_link(at_page, excerpts)}{cite_ops(entry, entry + link)}</p>'
             shown = partial_html(ev)
             if ev["image"]:
                 shown += _closeup_link(ev, "資料の書き出しの箇所（点線の枠）")
             items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{shown}</div></div>')
             actual = f"資料の文: 「{ev['actual']}」" if ev.get("actual") else ""
-            cited.append((f"{citation}（途中まで一致。{actual}）" if actual else f"{citation}（途中まで一致）")
-                         + _md_link(hit, ev, title))
+            cited.append((f"{entry}（{actual}）" if actual else entry) + link)
             continue
         if ev["image"]:
             what = "根拠の図（丸で囲んだもの）" if ev.get("kind") == "figure" else "根拠の箇所"
@@ -1432,11 +1451,10 @@ def _answer_html(answer: str, evidence: list[dict], excerpts=None, cite: tuple =
             shown = f'<a class="quote" href="#{ev["target"]}"><blockquote>{esc(ev["quote"])}</blockquote></a>'
             if ev["page"] and hit.get("pdf") and ev.get("kind") != "figure":
                 shown += '<p class="note-line">この節に書かれていますが、ページの上の位置は示せませんでした。</p>'
-        button = f'<button type="button" class="cite" data-live hidden data-cite="{esc(citation)}">引用をコピー</button>'
-        source = f'<p class="source">{head}{"".join(parts)}{_open_link(at_page, excerpts)}{button}</p>'
+        entry = citation if ev.get("kind") != "figure" else f"{citation}（{STATUS[status_of(ev)][1]}）"
+        source = f'<p class="source">{head}{"".join(parts)}{_open_link(at_page, excerpts)}{cite_ops(entry, entry + link)}</p>'
         items.append(f'<div class="evidence st-{cls}"{attrs}>{source}<div>{lead}{shown}</div></div>')
-        cited.append((citation if ev.get("kind") != "figure" else f"{citation}（{STATUS[status_of(ev)][1]}）")
-                     + _md_link(hit, ev, title))
+        cited.append(entry + link)
     text = answer or evidence[0]["quote"]
     return answer_section(text, evidence, items, flow and bool(answer), is_answer=bool(answer),
                           markdown=_markdown(title, answer, cited))
@@ -1484,6 +1502,23 @@ def _note_html(ev: dict, step: int) -> str:
     return f'<p class="step"><span class="no">{step}</span>{note}</p>'
 
 
+# How the evidence matched, counted in this order under the answer
+SUMMARY_LABELS = {"exact": "原文と一致", "figure": "指定の図", "near": "近くの図（推定）",
+                  "partial": "途中まで一致", "missing": "資料に見つからない"}
+
+
+def summary_html(evidence: list[dict]) -> str:
+    """「根拠 3 件：原文と一致 2・途中まで一致 1」 when some piece is not confirmed by the
+    documents; nothing when every piece is. A kind none of the pieces is is left out."""
+    counts: dict[str, int] = {}
+    for ev in evidence:
+        counts[status_of(ev)] = counts.get(status_of(ev), 0) + 1
+    if not (counts.get("partial") or counts.get("missing")):
+        return ""
+    parts = "・".join(f"{label} {counts[kind]}" for kind, label in SUMMARY_LABELS.items() if counts.get(kind))
+    return f'<p class="missing unverified" role="note">根拠 {len(evidence)} 件：{parts}</p>'
+
+
 ANSWER_SIZES = ((40, ""), (100, " mid"))  # characters -> size class; a longer answer is set smaller still
 
 
@@ -1500,9 +1535,7 @@ def answer_section(text: str, evidence: list[dict], items: list[str], therefore:
         head = f'<h2 class="evidence-head">根拠 {len(evidence)} 件</h2>' if len(evidence) > 1 else ""
     end = f'<p class="therefore"><span class="so">つまり</span><span>{esc(text)}</span></p>' if therefore else ""
     # said right under the answer: it reads as settled otherwise, however little of it was found
-    unsure = sum(1 for ev in evidence if ev["hit"] is None or ev.get("match") == "partial")
-    warn = (f'<p class="missing unverified" role="note">根拠 {len(evidence)} 件のうち {unsure} 件は、資料の中で確認できていません。</p>'
-            if unsure else "")
+    warn = summary_html(evidence)
     size = next((cls for limit, cls in ANSWER_SIZES if len(text) <= limit), " long")
     label = ('<p class="answer-label">AI の回答（資料とは照合していません）</p>' if is_answer
              else '<p class="answer-label">引用</p>')
@@ -1784,7 +1817,7 @@ def _pager(hit: dict, page: int) -> str:
     )
 
 
-def _citation(hit: dict, ev: dict, mode: str = "name", roots: list[str] = ()) -> str:
+def _citation(hit: dict, ev: dict, mode: str = "name", roots: list[str] = (), note: str = "") -> str:
     from docwhere.settings import cite_name
 
     where = [cite_name(hit["path"], mode, roots)]
@@ -1794,6 +1827,8 @@ def _citation(hit: dict, ev: dict, mode: str = "name", roots: list[str] = ()) ->
         where.append(_page_text(hit, ev["page"]))  # with the printed number, as the page is labelled
     if ev["row"]:
         where.append(f"{ev['row'][0]} {ev['row'][1]}行目")
+    if note:
+        where.append(note)
     return f"「{ev['quote']}」（{'、'.join(where)}）"
 
 
@@ -2149,6 +2184,11 @@ mark.ans { background: var(--marker-soft); font-weight: 700; }
 .history-find[hidden] { display: none; }
 .history-find input { flex: 1; max-width: 26em; padding: 5px 10px; font: inherit; font-size: 14px; color: var(--ink);
 #history-count { color: var(--muted); font-size: 12px; }
+.cite-ops { display: inline-flex; gap: 2px; margin-top: 6px; }
+.cite-ops[hidden] { display: none; }
+.cite-ops button { line-height: 1.6; }
+.cite-ops .cite { margin-top: 0; }
+.cite-ops .cite-more { padding: 3px 7px; }
 /* live reader (served pages only) */
 button { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--rule);
   border-radius: 4px; padding: 3px 10px; cursor: pointer; }
@@ -2341,7 +2381,7 @@ APP_JS = r"""(() => {
       if (window.pywebview && window.pywebview.api && window.pywebview.api.page) return window.pywebview.api;
       await new Promise((r) => setTimeout(r, 50));
     }
-    throw new Error("この画面からは操作できません（窓を開き直してください）");
+    throw new Error("この画面からは操作できません（ウィンドウを開き直してください）");
   };
   // what: the whole sentence, e.g. "ファイルを開けませんでした"
   const failed = (what) => (e) => toast(`${what}: ${(e && e.message) || e}`, true);
@@ -2406,7 +2446,13 @@ APP_JS = r"""(() => {
     const cite = event.target.closest("[data-cite]");
     if (cite) {
       event.preventDefault();
-      try { await (await bridge()).copy(cite.dataset.cite); toast("引用をコピーしました"); } catch (e) { failed("引用をコピーできませんでした")(e); }
+      copyCite(cite.closest("[data-ev]"), false);
+      return;
+    }
+    const citeMore = event.target.closest("[data-cite-md]");
+    if (citeMore) {
+      event.preventDefault();
+      openCiteMenu(citeMore);
       return;
     }
     const md = event.target.closest("[data-copy-md]");
@@ -2424,6 +2470,74 @@ APP_JS = r"""(() => {
       showPin(on);
     }
   });
+
+  // one piece of evidence with its source: as a sentence, or as Markdown with a link that opens it again
+  const copyCite = async (ev, markdown) => {
+    if (!ev) return;
+    const plain = ev.querySelector("[data-cite]");
+    const md = ev.querySelector("[data-cite-md]");
+    const text = markdown && md ? md.dataset.citeMd : plain ? plain.dataset.cite : `「${ev.dataset.quote}」（${ev.dataset.status}）`;
+    try {
+      await (await bridge()).copy(text);
+      toast(`根拠 ${ev.dataset.ev} をコピーしました（${markdown && md ? "リンクつき Markdown" : "出典つき"}）`);
+    } catch (e) { failed("根拠をコピーできませんでした")(e); }
+  };
+  let citeMenu = null;
+  let citeMenuFor = null;
+  const closeCiteMenu = (refocus) => {
+    if (!citeMenu || citeMenu.hidden) return;
+    citeMenu.hidden = true;
+    citeMenuFor.setAttribute("aria-expanded", "false");
+    if (refocus) citeMenuFor.focus();
+  };
+  const openCiteMenu = (button) => {
+    if (citeMenu && !citeMenu.hidden && citeMenuFor === button) { closeCiteMenu(true); return; }
+    if (!citeMenu) {
+      citeMenu = document.createElement("div");
+      citeMenu.className = "copy-actions";
+      citeMenu.setAttribute("role", "menu");
+      citeMenu.setAttribute("aria-label", "根拠のコピー");
+      const item = (label, hint, markdown) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.setAttribute("role", "menuitem");
+        b.textContent = label;
+        const small = document.createElement("small");
+        small.textContent = hint;
+        b.appendChild(small);
+        b.addEventListener("click", () => { const ev = citeMenuFor.closest("[data-ev]"); closeCiteMenu(true); copyCite(ev, markdown); });
+        return b;
+      };
+      citeMenu.append(
+        item("根拠をコピー（出典つき）", "引用と、ファイル・節・ページ", false),
+        item("リンクつき（Markdown）でコピー", "貼った先から、この画面のこの根拠を開けます", true),
+      );
+      citeMenu.addEventListener("keydown", (event) => {
+        event.stopPropagation();
+        const items = all("button", citeMenu);
+        const at = items.indexOf(document.activeElement);
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          items[(at + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus();
+        } else if (event.key === "Escape" || event.key === "Tab") {
+          event.preventDefault();
+          closeCiteMenu(true);
+        }
+      });
+      document.addEventListener("pointerdown", (event) => {
+        if (!citeMenu.hidden && !citeMenu.contains(event.target) && !event.target.closest("[data-cite-md]")) closeCiteMenu(false);
+      });
+      document.body.appendChild(citeMenu);
+    }
+    if (citeMenuFor) citeMenuFor.setAttribute("aria-expanded", "false");
+    citeMenuFor = button;
+    button.setAttribute("aria-expanded", "true");
+    citeMenu.hidden = false;
+    const box = button.getBoundingClientRect();
+    citeMenu.style.top = `${Math.min(box.bottom + 4, innerHeight - citeMenu.offsetHeight - 8)}px`;
+    citeMenu.style.left = `${Math.max(8, Math.min(box.left, innerWidth - citeMenu.offsetWidth - 8))}px`;
+    citeMenu.querySelector("button").focus();
+  };
 
   const showPin = (on) => all("[data-pin]").forEach((b) => {
     b.setAttribute("aria-pressed", String(on));
@@ -2962,7 +3076,7 @@ APP_JS = r"""(() => {
         <label><input type="radio" name="cite" value="full"> フルパス（PC の中の場所がそのまま写ります）</label>
       </fieldset>
       <fieldset>
-        <legend>回答ページの開き方</legend>
+        <legend>読み取り画面の開き方</legend>
         <label><input type="radio" name="viewer" value="window"> このウィンドウ</label>
         <label><input type="radio" name="viewer" value="browser"> ブラウザ</label>
       </fieldset>
@@ -2973,7 +3087,7 @@ APP_JS = r"""(() => {
         <label><input type="radio" name="arrival" value="flash"> 点滅だけ</label>
       </fieldset>
       <p class="error" role="alert" hidden></p>
-      <div class="buttons"><button value="cancel">キャンセル</button><button type="button" class="primary" data-save>保存</button></div>
+      <div class="buttons"><button value="cancel">やめる</button><button type="button" class="primary" data-save>保存</button></div>
     </form>`;
 
   async function openSettings() {
@@ -3108,12 +3222,24 @@ APP_JS = r"""(() => {
     goTo(evidence[evAt]);
     toast(`根拠 ${evidence[evAt].dataset.ev} / ${evidence.length}（${evidence[evAt].dataset.status}）`);
   };
-  const copyEvidence = async () => {
-    const ev = evidence[evAt] || evidence.find((e) => { const b = e.getBoundingClientRect(); return b.bottom > 0 && b.top < innerHeight; }) || evidence[0];
-    if (!ev) return;
-    const cite = ev.querySelector("[data-cite]");
-    const text = cite ? cite.dataset.cite : `「${ev.dataset.quote}」（${ev.dataset.status}）`;
-    try { await (await bridge()).copy(text); toast(`根拠 ${ev.dataset.ev} を出典つきでコピーしました`); } catch (e) { failed("コピーできませんでした")(e); }
+  // c: the piece stepped to with n / p while it is still on screen, else the one nearest the
+  // middle of the window, in the answer or framed on a page
+  const onScreen = (el) => { const b = el.getBoundingClientRect(); return b.width > 0 && b.bottom > 0 && b.top < innerHeight; };
+  const nearestEvidence = () => {
+    let best = null, bestGap = Infinity;
+    for (const el of all(".answer .evidence[data-ev], .spot[data-ev]")) {
+      if (!onScreen(el)) continue;
+      const b = el.getBoundingClientRect();
+      const gap = Math.abs((b.top + b.bottom) / 2 - innerHeight / 2);
+      if (gap < bestGap) { bestGap = gap; best = el; }
+    }
+    return best && evidenceOf(best.dataset.ev);
+  };
+  const copyEvidence = () => {
+    const stepped = evidence[evAt];
+    const steppedPlace = stepped && ((stepped.dataset.target && document.getElementById(stepped.dataset.target)) || stepped);
+    const ev = (stepped && (onScreen(stepped) || onScreen(steppedPlace)) ? stepped : nearestEvidence()) || evidence[0];
+    copyCite(ev, false);
   };
   // a number, a frame on a page or an item of the side list: what that evidence is, in a pop-up
   let pop = null;

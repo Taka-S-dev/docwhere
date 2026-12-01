@@ -383,9 +383,11 @@ def test_a_quote_that_departs_from_the_document_is_not_shown_as_found(tmp_path, 
     assert "quotes found: 0/1" in out.err and f"partly found (differs from the document after its start): {invented}" in out.err
     html = Path(out.out.strip()).read_text(encoding="utf-8")
     hero = html[html.index('<section class="answer"') : html.index("</section>")]
-    assert "根拠 1 件のうち 1 件は、資料の中で確認できていません。" in hero
+    assert "根拠 1 件：途中まで一致 1" in hero
     assert "at most 5 times" in hero  # the document's own sentence, to compare with
-    assert "引用をコピー" not in hero and 'has-evidence"' not in html  # nothing to cite, no page marked as evidence
+    assert 'has-evidence"' not in html  # no page marked as evidence
+    # it can still be copied, saying it departs from the document
+    assert f'data-cite="「{invented}」（manual\\m.pdf、p.5、資料の文と途中まで一致）"' in hero
     rail = html[html.index('<nav class="rail"') : html.index("</nav>")]
     assert "途中まで一致" in rail
 
