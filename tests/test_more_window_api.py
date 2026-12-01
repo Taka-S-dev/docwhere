@@ -74,6 +74,7 @@ CALLS = {
     "remember_scroll": ("20260101-000000.html", 10),
     "keep_question": ("20260101-000000.html", True),
     "forget_question": ("20260101-000000.html",),
+    "page_text": ("x.pdf", 1),
     "copy_page": ("x.pdf", 1, [], [], None, "", [], None),
     "copy_options": (),
     "save_copy_options": ({"copy_caption": False},),

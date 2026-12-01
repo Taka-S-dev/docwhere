@@ -958,11 +958,19 @@ def _sheet_table(
                 continue
             # the columns the marked rows match in are always shown, however far to the right
             wanted_text = [_folded(t) for t in hit["terms"]] + [_folded(c) for q in quotes for c in (_cells(q) if is_row(q) else [q])]
-            matched = sorted({c for r in marked for c, v in values.get(r, {}).items()
-                              if any(w and (w in _folded(v) or _folded(v) in w) for w in wanted_text)} - set(every[:SHEET_MAX_COLS]))
-            matched = matched[:SHEET_MAX_COLS // 2]
+            hit_cols = {c for r in marked for c, v in values.get(r, {}).items()
+                        if any(w and (w in _folded(v) or _folded(v) in w) for w in wanted_text)}
+            matched = sorted(hit_cols - set(every[:SHEET_MAX_COLS]))[:SHEET_MAX_COLS // 2]
             cols = sorted(every[:SHEET_MAX_COLS - len(matched)] + matched)
             hidden = len(every) - len(cols)
+            # a column shown after columns left out is set apart, so J next to Q is not read as J next to K
+            skips = {c for i, c in enumerate(cols) if i and c != cols[i - 1] + 1}
+
+            def col_class(c: int) -> str:
+                names = [n for n, on in (("hit-col", c in hit_cols), ("after-gap", c in skips)) if on]
+                return f' class="{" ".join(names)}"' if names else ""
+
+            gap_attr = ' class="after-gap"'
             body, previous = [], None
             for r in wanted:
                 if previous is not None and r != previous + 1:
@@ -972,10 +980,13 @@ def _sheet_table(
                 attrs = ' class="header-row"' if r == header else ""
                 if r in marked:
                     attrs = f' class="hit-row" id="{_row_id(hit, sheet, r)}"' if ids else ' class="hit-row"'
-                tds = "".join(f"<td>{_mark(cells.get(c, ''), hit['terms'], quotes)[0]}</td>" for c in cols)
+                tds = "".join(f'<td{gap_attr if c in skips else ""}>{_mark(cells.get(c, ""), hit["terms"], quotes)[0]}</td>'
+                              for c in cols)
                 more = '<td class="more"></td>' if hidden else ""
                 body.append(f'<tr{attrs}><th scope="row">{r}</th>{tds}{more}</tr>')
-            letters = "".join(f"<th>{_column_letter(c)}</th>" for c in cols)
+            letters = "".join(
+                f'<th{col_class(c)}' + (f' title="{_column_letter(cols[i - 1])} 列から {_column_letter(c)} 列の間は省略しています"' if c in skips else "")
+                + f">{_column_letter(c)}</th>" for i, c in enumerate(cols))
             if hidden:
                 letters += f'<th class="more">… 他 {hidden} 列</th>'
             tables.append(
@@ -2116,11 +2127,14 @@ blockquote { margin: 14px 0 0; padding: 2px 0 2px 14px; border-left: 3px solid v
 .sheet td { min-width: 6em; max-width: 28em; white-space: pre-wrap; word-break: break-word; }
 .sheet tr.header-row td { font-weight: 700; background: var(--term); }
 .sheet tr.hit-row td { background: var(--marker-soft); }
-.sheet tr.hit-row th { border-left: 4px solid var(--marker); color: var(--ink); font-weight: 700; scroll-margin-top: 12px; }
+.sheet tr.hit-row th { border-left: 4px solid var(--marker-line); color: var(--ink); font-weight: 700; scroll-margin-top: 12px; }
+/* the columns the row was found by, and a column shown after columns left out */
+.sheet thead th.hit-col { color: var(--ink); font-weight: 700; box-shadow: inset 0 -3px 0 var(--marker-line); }
+.sheet .after-gap { border-left: 2px dashed var(--rule); }
 .sheet tr.gap td { color: var(--muted); text-align: center; padding: 0; }
 .sheet .more { color: var(--muted); font-size: 12px; white-space: nowrap; min-width: 0; }
 .evidence .sheet { margin-top: 12px; }
-.page { margin: 22px 0 0; max-width: 880px; scroll-margin-top: 12px; }
+.page { margin: 22px 0 0; max-width: min(1400px, 100%); scroll-margin-top: 12px; }
 .page figcaption { margin: 0 0 6px; color: var(--muted); font-size: 13px; }
 /* a region of the page being chosen to copy: drawn over the page, links included */
 .select-layer { position: absolute; inset: 0; z-index: 5; cursor: crosshair; background: rgba(0, 0, 0, .06); touch-action: none; }
@@ -2223,20 +2237,33 @@ mark.ans { background: var(--marker-soft); font-weight: 700; }
 .history-find { display: flex; align-items: center; gap: 10px; margin: 16px 0 0; }
 .history-find[hidden] { display: none; }
 .history-find input { flex: 1; max-width: 26em; padding: 5px 10px; font: inherit; font-size: 14px; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; }
 #history-count { color: var(--muted); font-size: 12px; }
+
+/* one piece of evidence copied with its source; the ▾ offers it as Markdown with a link */
 .cite-ops { display: inline-flex; gap: 2px; margin-top: 6px; }
 .cite-ops[hidden] { display: none; }
 .cite-ops button { line-height: 1.6; }
 .cite-ops .cite { margin-top: 0; }
 .cite-ops .cite-more { padding: 3px 7px; }
+/* find in this view: the matches marked without touching the page's own markup */
+.find { position: fixed; top: 10px; right: 16px; z-index: 35; display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; box-shadow: 0 6px 22px rgba(0, 0, 0, .25); }
+.find[hidden] { display: none; }
+.find input { width: min(260px, 50vw); padding: 4px 8px; font: inherit; font-size: 14px; color: var(--ink); background: var(--bg);
+  border: 1px solid var(--rule); border-radius: 4px; }
+.find .find-count { min-width: 5.5em; color: var(--muted); font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; }
+.find .find-count.none { color: var(--warn); }
+::highlight(find-all) { background-color: #b7d3ff; color: #111; }
+::highlight(find-now) { background-color: #ff9632; color: #111; }
 /* a way past a document's page toolbars, seen only when Tab reaches it */
 .skip { position: absolute; left: -9999px; }
 .skip:focus { position: static; display: inline-block; margin: 0 0 6px; padding: 2px 10px; background: var(--surface);
+  border: 1px solid var(--blue); border-radius: 4px; }
 /* live reader (served pages only) */
 button { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--rule);
   border-radius: 4px; padding: 3px 10px; cursor: pointer; }
 button:hover { border-color: var(--blue); }
-button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .actions { margin: 8px 0 0; }
 .cite { margin-top: 6px; }
 /* one row that stays at the top of the window while its page is being read */
@@ -2769,6 +2796,14 @@ APP_JS = r"""(() => {
         toast("画像をコピーしました。Excel などに貼り付けられます");
       } catch (e) { failed("画像をコピーできませんでした")(e); }
     };
+    const copyText = async () => {
+      try {
+        const text = await withTimeout((await bridge()).page_text(pdf, page), PAGE_TIMEOUT);
+        if (!text) { toast("このページには文字がありません（画像だけのページです）"); return; }
+        await (await bridge()).copy(text);
+        toast(`${pageText(page)} の文字をコピーしました`);
+      } catch (e) { failed("ページの文字をコピーできませんでした")(e); }
+    };
     const copyRegion = () => {
       if (frame.querySelector(".select-layer")) return;
       const layer = document.createElement("div");
@@ -2810,7 +2845,7 @@ APP_JS = r"""(() => {
       });
     };
     figure.querySelector("[data-copy]").addEventListener("click", (event) =>
-      openCopyActions(event.currentTarget, { page: () => copyPicture(null), region: copyRegion }));
+      openCopyActions(event.currentTarget, { page: () => copyPicture(null), region: copyRegion, text: copyText }));
     figure.querySelector("[data-jump]").addEventListener("submit", (event) => {
       event.preventDefault();
       const input = event.target.querySelector("input");
@@ -2880,11 +2915,13 @@ APP_JS = r"""(() => {
     sharpenTimer = setTimeout(() => readers.filter((r) => r.near).forEach(sharpenSoon), 400);
     if (save) bridge().then((api) => api.save_zoom(zoom.mode, zoom.scale)).catch(() => {});
   }
+  const nextStep = (scale, direction) => {
+    const i = STEPS.findIndex((s) => s >= scale - 0.001);
+    return STEPS[Math.max(0, Math.min(STEPS.length - 1, (i < 0 ? STEPS.length - 1 : i) + direction))];
+  };
   function stepZoom(direction) {
-    const i = STEPS.findIndex((s) => s >= zoom.scale - 0.001);
-    const next = STEPS[Math.max(0, Math.min(STEPS.length - 1, (i < 0 ? STEPS.length - 1 : i) + direction))];
     zoom.mode = "width";
-    zoom.scale = next;
+    zoom.scale = nextStep(zoom.scale, direction);
     applyZoom(true);
   }
   document.addEventListener("click", (event) => {
@@ -3015,6 +3052,7 @@ APP_JS = r"""(() => {
       copyActions.append(
         item("ページ全体をコピー", "検索語の印つき。Excel などに貼れます", (t) => t.page()),
         item("囲んでコピー", "ページの一部をドラッグで囲みます", (t) => t.region()),
+        item("ページの文字をコピー", "画像ではなく文字で。ほかの文書に貼れます", (t) => t.text()),
         item("出典の入れ方…", "画像の下に入れるファイル名・見出し・ページ", (t) => openCopyMenu(t.button)),
       );
       document.body.appendChild(copyActions);
@@ -3480,6 +3518,187 @@ APP_JS = r"""(() => {
     header.after(skip);
   });
 
+  // ---- Ctrl+wheel over a page: larger or smaller about the point under the pointer
+  let wheelSum = 0;
+  let saveZoomTimer = 0;
+  document.addEventListener("wheel", (event) => {
+    if (!event.ctrlKey) return;
+    const frame = event.target.closest && event.target.closest(".page-img");
+    const scroller = frame && frame.closest(".page-scroll");
+    if (!scroller) return;
+    event.preventDefault();
+    wheelSum += event.deltaY;
+    if (Math.abs(wheelSum) < 50) return;  // a touchpad sends many small steps
+    const direction = wheelSum < 0 ? 1 : -1;
+    wheelSum = 0;
+    const img = frame.querySelector("img");
+    const before = img.getBoundingClientRect();
+    if (!before.width || !before.height) return;
+    const fx = (event.clientX - before.left) / before.width;
+    const fy = (event.clientY - before.top) / before.height;
+    const from = zoom.mode === "fit" ? before.width / Math.max(1, scroller.clientWidth) : zoom.scale;
+    zoom.mode = "width";
+    zoom.scale = nextStep(from, direction);
+    applyZoom(false);
+    const after = img.getBoundingClientRect();
+    scroller.scrollLeft += after.left + fx * after.width - event.clientX;
+    window.scrollBy(0, after.top + fy * after.height - event.clientY);
+    clearTimeout(saveZoomTimer);
+    saveZoomTimer = setTimeout(() => bridge().then((api) => api.save_zoom(zoom.mode, zoom.scale)).catch(() => {}), 600);
+  }, { passive: false });
+
+  // ---- a table wider than the window starts scrolled to the column its row was found by
+  all(".sheet-scroll").forEach((scroller) => {
+    const col = scroller.querySelector("thead th.hit-col");
+    if (!col || scroller.scrollWidth <= scroller.clientWidth) return;
+    const x = col.getBoundingClientRect().left - scroller.getBoundingClientRect().left + scroller.scrollLeft;
+    if (x + col.offsetWidth > scroller.clientWidth) scroller.scrollLeft = Math.max(0, x - scroller.clientWidth / 3);
+  });
+
+  // ---- find in this view (Ctrl+F or /): the answer, the evidence and the documents' text, closed
+  // sections included. The matches are marked as highlights, so the page's own markup is untouched.
+  const finder = (() => {
+    if (!(window.CSS && CSS.highlights && window.Highlight)) return null;
+    const box = document.createElement("div");
+    box.className = "find";
+    box.setAttribute("role", "search");
+    box.hidden = true;
+    const input = document.createElement("input");
+    input.type = "search";
+    input.placeholder = "この画面の中を探す";
+    input.setAttribute("aria-label", "この画面の中を探す");
+    input.title = "Enter で次、Shift+Enter で前。ページの画像の中の文字は探せません";
+    input.autocomplete = "off";
+    const count = document.createElement("span");
+    count.className = "find-count";
+    count.setAttribute("role", "status");
+    const button = (text, label, run) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      b.addEventListener("click", run);
+      return b;
+    };
+    box.append(input, count, button("↑", "前の一致（Shift+Enter）", () => step(-1)), button("↓", "次の一致（Enter）", () => step(1)),
+      button("×", "閉じる（Esc）", () => close()));
+    document.body.appendChild(box);
+    const SKIP = "button, script, style, .pager, .trail, .find, .static-only, .skip, dialog, [hidden]";
+    const MAX = 2000;
+    let text = null;  // the view's text, folded, with where each character came from
+    let ranges = [];
+    let at = -1;
+    let back = null;
+    let timer = 0;
+    let pending = false;  // typed, not yet looked for
+    const collect = () => {
+      const root = document.querySelector(".wrap") || document.body;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode: (n) => (n.parentElement && n.parentElement.closest(SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+      });
+      let hay = "";
+      const from = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const value = node.nodeValue;
+        for (let i = 0; i < value.length;) {
+          const size = value.codePointAt(i) > 0xffff ? 2 : 1;
+          // folded as quotes are compared: width and case alike, no white space (lines wrap anywhere)
+          const folded = value.slice(i, i + size).normalize("NFKC").toLowerCase().replace(/\s+/g, "");
+          for (let k = 0; k < folded.length; k++) from.push([node, i, i + size]);
+          hay += folded;
+          i += size;
+        }
+      }
+      return { hay, from };
+    };
+    const show = () => {
+      CSS.highlights.set("find-all", new Highlight(...ranges));
+      if (at < 0 || !ranges[at]) { CSS.highlights.delete("find-now"); return; }
+      const range = ranges[at];
+      CSS.highlights.set("find-now", new Highlight(range));
+      // a match in a closed section opens it
+      for (let d = range.startContainer.parentElement.closest("details"); d; d = d.parentElement && d.parentElement.closest("details")) d.open = true;
+      const place = range.startContainer.parentElement;
+      const r = range.getBoundingClientRect();
+      if (r.top < 80 || r.bottom > innerHeight - 80) place.scrollIntoView({ block: "center", inline: "nearest" });
+    };
+    const search = () => {
+      pending = false;
+      const needle = input.value.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
+      ranges = [];
+      at = -1;
+      if (needle) {
+        text = text || collect();
+        for (let i = text.hay.indexOf(needle); i >= 0 && ranges.length < MAX; i = text.hay.indexOf(needle, i + needle.length)) {
+          const [startNode, start] = text.from[i];
+          const [endNode, , end] = text.from[i + needle.length - 1];
+          const range = document.createRange();
+          range.setStart(startNode, start);
+          range.setEnd(endNode, end);
+          ranges.push(range);
+        }
+        // the first match at or below the top of the window, so the search starts where the reader is
+        at = ranges.length ? Math.max(0, ranges.findIndex((r) => r.getBoundingClientRect().bottom > 0)) : -1;
+      }
+      say();
+      show();
+    };
+    const say = () => {
+      count.classList.toggle("none", Boolean(input.value.trim()) && !ranges.length);
+      count.textContent = !input.value.trim() ? "" : ranges.length ? `${at + 1} / ${ranges.length}${ranges.length >= MAX ? "+" : ""}` : "見つかりません";
+    };
+    const step = (direction) => {
+      if (!ranges.length) { search(); return; }
+      at = (at + direction + ranges.length) % ranges.length;
+      say();
+      show();
+    };
+    const open = () => {
+      if (box.hidden) {
+        back = document.activeElement;
+        text = null;  // read again: the page turned or a section opened since
+        box.hidden = false;
+        if (input.value) search();
+      }
+      input.focus();
+      input.select();
+    };
+    const close = () => {
+      if (box.hidden) return;
+      box.hidden = true;
+      CSS.highlights.delete("find-all");
+      CSS.highlights.delete("find-now");
+      if (back && back.focus && document.contains(back)) back.focus();
+    };
+    input.addEventListener("input", () => { pending = true; clearTimeout(timer); timer = setTimeout(search, 150); });
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation();  // letters typed here are not the view's keys
+      if (event.key === "Enter" || event.key === "F3") {
+        event.preventDefault();
+        clearTimeout(timer);
+        if (pending) search();  // the first press shows the first match; the next ones step
+        else step(event.shiftKey ? -1 : 1);
+      }
+      else if (event.key === "Escape") { event.preventDefault(); close(); }
+    });
+    return { open, close, step, active: () => !box.hidden };
+  })();
+  document.addEventListener("keydown", (event) => {
+    if (!finder || document.querySelector("dialog[open]")) return;
+    const typing = event.target.closest && event.target.closest("input, textarea, select, [contenteditable]");
+    if (event.ctrlKey && !event.altKey && !event.metaKey && (event.key === "f" || event.key === "F")) {
+      event.preventDefault();
+      finder.open();
+    } else if (event.key === "F3" && finder.active()) {
+      event.preventDefault();
+      finder.step(event.shiftKey ? -1 : 1);
+    } else if (event.key === "/" && !typing && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault();
+      finder.open();
+    }
+  }, true);
+
   // ---- the history page: narrow the list, keep a question from being deleted, delete one
   const historyList = document.querySelector(".history-list");
   if (historyList) {
@@ -3549,9 +3768,10 @@ APP_JS = r"""(() => {
     if (!(await openView(to.file))) loadAround();  // the buttons then lead to the questions still kept
   };
   const KEYS = [
-    ["n / p", "次 / 前の根拠へ（ページの枠の位置へ移動）"], ["c", "今の根拠を出典つきでコピー"],
+    ["n / p", "次 / 前の根拠へ（ページの枠の位置へ移動）"], ["c", "根拠をコピー（出典つき）：n / p で選んだもの、なければ画面の中央の根拠"],
     ["← / →", "画面の中のページをめくる"], ["Backspace", "参照元のページに戻る"], ["Home", "検索で開いたページに戻る"],
-    ["+ / − / 0", "拡大 / 縮小 / 100%"], ["Alt+← / Alt+→", "前 / 次の質問"], ["Esc", "メッセージや一覧を閉じる"], ["?", "このキーの一覧"],
+    ["+ / − / 0", "拡大 / 縮小 / 100%"], ["Alt+← / Alt+→", "前 / 次の質問"], ["Ctrl+F または /", "この画面の中を探す（Enter で次・Shift+Enter で前）"],
+    ["Esc", "メッセージや一覧を閉じる"], ["?", "このキーの一覧"],
   ];
   const showKeys = () => {
     let dialog = document.getElementById("keys");

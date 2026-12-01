@@ -629,6 +629,17 @@ class Api:
         return done
 
     @bridge_method
+    def page_text(self, pdf: str, page: int) -> str:
+        """The text of one page of an indexed PDF, in reading order."""
+        allowed(self._db, pdf, renditions=True, pdf_only=True)
+        with self._pdf_lock:
+            doc = self._open_pdf(pdf)
+            page = int(page)
+            if not 1 <= page <= doc.page_count:
+                raise LookupError(f"この PDF に {page} ページ目はありません")
+            return doc[page - 1].get_text("text", sort=True).strip()
+
+    @bridge_method
     def copy_page(self, pdf: str, page: int, terms: list, quotes: list, region: list | None, source: str,
                   trail: list, printed: int | None, partial: list | None = None, circles: list | None = None) -> str:
         """Put the page (or ``region`` of it: [x0, y0, x1, y1] as fractions of its width and
