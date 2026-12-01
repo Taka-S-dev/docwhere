@@ -231,6 +231,9 @@ class ManageApi:
         self._roots_lock = threading.Lock()
         self._history_lock = threading.Lock()  # two searches settling at once write the file in turn
         self._tab = "folders"  # the tab showing, which the window's title names
+        self._doc_lock = threading.Lock()
+        self._doc_job: dict = {}  # the check of .doc and .ppt files started from the settings (see doc_check)
+        self._doc_thread: threading.Thread | None = None
 
     def _index(self) -> Index:
         return Index(self._db)
@@ -1432,8 +1435,54 @@ class ManageApi:
 
         hit = self._hit(int(n))
         if Path(hit["path"]).suffix.lower() != ".pdf":
-            raise ValueError("検索タブで PDF の結果を選ぶと、そのページで試せます")
+            raise ValueError("検索タブで PDF が見つかる検索をすると、その 1 件目で試せます")
         return try_pdf_app(hit["path"], int((hit.get("anchor") or {}).get("page") or 1), program, args)
+
+    @bridge_method
+    def doc_check(self, start: bool = False) -> dict:
+        """Whether this PC's .doc and .ppt files read without Office as Word and PowerPoint read
+        them (what ``docwhere doc-check`` tells), checked on the window's own thread: started
+        when ``start`` and none is under way, and in any case how far it went."""
+        with self._doc_lock:
+            job = self._doc_job
+            if start and not job.get("running"):
+                job = self._doc_job = {"running": True, "done": 0, "total": 0, "found": 0, "result": None, "error": None}
+                self._doc_thread = threading.Thread(target=self._run_doc_check, args=(job,), daemon=True)
+                self._doc_thread.start()
+            return dict(job)
+
+    def _run_doc_check(self, job: dict) -> None:
+        from docwhere import doccheck
+        from docwhere.index import MAX_FILE_BYTES
+
+        try:
+            index = self._index()
+            try:
+                rows = index.db.execute("SELECT path FROM files WHERE key LIKE '%.doc' OR key LIKE '%.ppt'").fetchall()
+            finally:
+                index.close()
+            found = sorted({Path(r["path"]) for r in rows
+                            if Path(r["path"]).is_file() and doccheck._size(Path(r["path"])) <= MAX_FILE_BYTES})
+            if not found:
+                raise LookupError("インデックスに .doc・.ppt のファイルがありません")
+            picked = doccheck.sample(found, doccheck.DEFAULT_SAMPLE)
+            with self._doc_lock:
+                job.update(found=len(found), total=len(picked))
+
+            def progress(done: int, total: int) -> None:
+                with self._doc_lock:
+                    job.update(done=done, total=total)
+
+            report = doccheck.check(picked, len(found), progress)
+            with self._doc_lock:
+                job["result"] = report.as_dict()
+        except Exception as e:  # noqa: BLE001 - said in the dialog, which waits for an answer
+            logging.getLogger("docwhere.window").exception("checking .doc and .ppt files failed")
+            with self._doc_lock:
+                job["error"] = str(e) if isinstance(e, LookupError) else f"確かめられませんでした（{type(e).__name__}: {e}）"
+        finally:
+            with self._doc_lock:
+                job["running"] = False
 
     # ---- the notes map
 
@@ -1886,32 +1935,34 @@ BODY = """<div class="wrap" id="app">
 <dialog id="settings" aria-labelledby="settings-title"><form method="dialog" class="confirm settings">
   <h2 id="settings-title">設定</h2>
   <fieldset>
-    <legend>PDF を開くアプリ</legend>
+    <legend>PDF を開くアプリ <small class="when">反映: すぐ</small></legend>
     <label class="choice"><input type="radio" name="pdfmode" value="auto"> 自動（Acrobat があれば Acrobat、なければ Windows の既定のアプリ）</label>
     <label class="choice"><input type="radio" name="pdfmode" value="custom"> アプリを指定する</label>
-    <div class="custom" id="settings-custom">
+    <fieldset class="custom" id="settings-custom">
       <label>プログラム<span class="add-row"><input type="text" name="program" spellcheck="false"><button type="button" class="btn" id="settings-browse">参照…</button></span></label>
       <label>引数<input type="text" name="args" spellcheck="false"></label>
       <p class="hint">{page} にページ番号、{file} に PDF のパスが入ります。SumatraPDF と Acrobat は選ぶと自動で入ります。</p>
-      <button type="button" class="btn" id="settings-try" title="検索タブで選んでいる PDF の結果を、そのページで開きます">選んでいる PDF の結果で試す</button>
+      <button type="button" class="btn" id="settings-try" title="検索タブで直前に探した結果のうち、最初の PDF をそのページで開きます">試す（直前の検索の 1 件目の PDF で開きます）</button>
       <p class="hint" id="settings-tried" aria-live="polite" hidden></p>
-    </div>
+    </fieldset>
   </fieldset>
-  <label>ウィンドウの名前<input type="text" name="title" spellcheck="false" maxlength="80"></label>
+  <label>ウィンドウの名前 <small class="when">反映: このウィンドウはすぐ、読み取り画面は次に開くときから</small><input type="text" name="title" spellcheck="false" maxlength="80"></label>
   <p class="hint">読み取り画面と、このウィンドウの名前に使います。</p>
-  <label class="check"><input type="checkbox" name="caption"> 画像をコピーするとき、下に出典（ファイル名・見出し・ページ）を入れる</label>
+  <label class="check"><input type="checkbox" name="caption"> 画像をコピーするとき、下に出典（ファイル名・見出し・ページ）を入れる <small class="when">反映: すぐ</small></label>
   <fieldset>
-    <legend>出典に入れる場所</legend>
+    <legend>出典に入れる場所 <small class="when">反映: すぐ（読み取り画面に書いてある出典は、次に開くページから）</small></legend>
     <label class="choice"><input type="radio" name="cite" value="name"> ファイル名だけ</label>
     <label class="choice"><input type="radio" name="cite" value="root"> インデックスのフォルダから（例: 資料&#92;第2版&#92;仕様書.pdf）</label>
     <label class="choice"><input type="radio" name="cite" value="full"> フルパス（PC の中の場所がそのまま写ります）</label>
   </fieldset>
-  <label class="check"><input type="checkbox" name="docfast"> 古い Word・PowerPoint のファイル（.doc・.ppt）を Office を使わずに読む（速い。Office で読んだときと同じ結果になり、同じに読めないファイルは Office で読む）</label>
-  <p class="hint">切り替える前に、コマンドの docwhere doc-check で、この PC の .doc・.ppt が Office と同じに読めるかを確かめられます。</p>
-  <label class="check"><input type="checkbox" name="pictures"> PDF の中の画像を数える（表や画面が画像になっているページを、検索の結果で知らせます）</label>
-  <p class="hint">画像の中の文字は読みません。数えると、画像の多い PDF の読み込みが 4 割ほど長くなります。切り替えた後の読み込みから変わります。</p>
+  <label class="check"><input type="checkbox" name="docfast"> 古い Word・PowerPoint のファイル（.doc・.ppt）を Office を使わずに読む（速い。Office で読んだときと同じ結果になり、同じに読めないファイルは Office で読む） <small class="when">反映: 次の読み込みから</small></label>
+  <p class="hint doc-check">切り替える前に、この PC の .doc・.ppt が Office と同じに読めるかを確かめられます。
+    <button type="button" class="btn" id="settings-doc-check">Office なしで同じに読めるか確かめる</button></p>
+  <p class="hint" id="settings-doc-state" aria-live="polite" hidden></p>
+  <label class="check"><input type="checkbox" name="pictures"> PDF の中の画像を数える（表や画面が画像になっているページを、検索の結果で知らせます） <small class="when">反映: 次の読み込みから</small></label>
+  <p class="hint">画像の中の文字は読みません。数えると、画像の多い PDF の読み込みが 4 割ほど長くなります。</p>
   <fieldset>
-    <legend>読み取り画面の開き方</legend>
+    <legend>読み取り画面の開き方 <small class="when">反映: 次に開く読み取り画面から</small></legend>
     <label class="choice"><input type="radio" name="viewer" value="window"> 専用のウィンドウ</label>
     <label class="choice"><input type="radio" name="viewer" value="browser"> ブラウザ</label>
   </fieldset>
@@ -2447,7 +2498,11 @@ dialog#confirm::backdrop, dialog#settings::backdrop { background: rgba(0, 0, 0, 
 .settings input[type=text]:focus-visible { outline: 2px solid var(--blue); outline-offset: 0; border-color: transparent; }
 .settings .add-row { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
 .settings .add-row input { flex: 1; }
-.settings .custom[aria-disabled="true"] { opacity: .5; pointer-events: none; }
+/* the program's fields, inside the PDF box without a box of their own; off (and out of Tab's way) on 自動 */
+.settings fieldset.custom { margin: 4px 0 0; padding: 0; border: 0; min-width: 0; }
+.settings fieldset.custom:disabled { opacity: .5; }
+.settings .when { margin-left: 6px; color: var(--muted); font-size: 12px; font-weight: 400; }
+.settings .doc-check .btn { margin-left: 6px; padding: 2px 10px; font-size: 12px; }
 .settings .hint { margin: 4px 0 8px; color: var(--muted); font-size: 12px; }
 .settings .error { margin: 0 0 12px; color: var(--warn); }
 .confirm { padding: 20px 22px; }
@@ -2711,8 +2766,23 @@ MANAGE_JS = r"""(() => {
   const showSettingsError = (e) => { settingsError.textContent = reason(e); settingsError.hidden = false; };
   const pdfMode = (mode) => {
     $(`input[name=pdfmode][value=${mode}]`, settingsForm).checked = true;
-    $("#settings-custom").setAttribute("aria-disabled", String(mode === "auto"));
+    // a disabled fieldset: its fields and 試す are out of Tab's way too, not only greyed
+    $("#settings-custom").disabled = mode === "auto";
   };
+  const settingsValues = () => {
+    const auto = $("input[name=pdfmode][value=auto]", settingsForm).checked;
+    return {
+      pdf_program: auto ? "" : field("program").value,
+      pdf_args: auto ? "" : field("args").value,
+      title: field("title").value,
+      viewer: $("input[name=viewer]:checked", settingsForm).value,
+      copy_caption: field("caption").checked,
+      cite_path: $("input[name=cite]:checked", settingsForm).value,
+      count_pictures: field("pictures").checked,
+      doc_reader: field("docfast").checked ? "fast" : "office",
+    };
+  };
+  let settingsAsOpened = "";  // the values the dialog opened with: Esc asks before dropping others
   const openSettings = () => api.settings().then((current) => {
     field("program").value = current.pdf_program;
     field("args").value = current.pdf_args;
@@ -2725,7 +2795,9 @@ MANAGE_JS = r"""(() => {
     pdfMode(current.pdf_program ? "custom" : "auto");
     settingsError.hidden = true;
     $("#settings-tried").hidden = true;
+    settingsAsOpened = JSON.stringify(settingsValues());
     settingsBox.showModal();
+    docCheck(false);
   }).catch(failed("設定を開けませんでした"));
   settingsForm.querySelectorAll("input[name=pdfmode]").forEach((r) => r.addEventListener("change", () => pdfMode(r.value)));
   field("program").addEventListener("change", () => {
@@ -2737,28 +2809,54 @@ MANAGE_JS = r"""(() => {
     return api.preset(chosen).then((a) => { field("args").value = a; });
   }).catch(showSettingsError));
   $("#settings-try").addEventListener("click", () => {
-    const hit = results && results.hits ? results.hits[activeHit] : null;
-    if (!hit) { showSettingsError("検索タブで PDF の結果を選ぶと、そのページで試せます"); return; }
+    // the first PDF the last search found, whichever hit is chosen: what the button says
+    const hits = results && results.hits ? results.hits : [];
+    const hit = hits.find((x) => /\.pdf$/i.test(String(x.path)));
+    if (!hit) { showSettingsError("検索タブで PDF が見つかる検索をすると、その 1 件目で試せます"); return; }
     settingsError.hidden = true;
     // said in the dialog: a toast would sit behind it
     api.try_pdf(field("program").value, field("args").value, hit.n)
       .then((r) => { $("#settings-tried").textContent = r; $("#settings-tried").hidden = false; }).catch(showSettingsError);
   });
+  // Esc closes a dialog at once: with something changed in it, it asks first
+  settingsBox.addEventListener("cancel", (e) => {
+    if (JSON.stringify(settingsValues()) === settingsAsOpened) return;
+    e.preventDefault();
+    confirmAction("変更を捨てますか？", "設定に保存していない変更があります。", "捨てる", true)
+      .then((ok) => { if (ok) settingsBox.close(); else field("title").focus(); });
+  });
   $("#settings-cancel").addEventListener("click", () => settingsBox.close());
   settingsForm.addEventListener("submit", (e) => {
     e.preventDefault();  // the dialog closes once the settings are saved, not before
-    const auto = $("input[name=pdfmode][value=auto]", settingsForm).checked;
-    api.save_settings({
-      pdf_program: auto ? "" : field("program").value,
-      pdf_args: auto ? "" : field("args").value,
-      title: field("title").value,
-      viewer: $("input[name=viewer]:checked", settingsForm).value,
-      copy_caption: field("caption").checked,
-      cite_path: $("input[name=cite]:checked", settingsForm).value,
-      count_pictures: field("pictures").checked,
-      doc_reader: field("docfast").checked ? "fast" : "office",
-    }).then((saved) => { citeMode = saved.cite_path; settingsBox.close(); toast("設定を保存しました"); }).catch(showSettingsError);
+    api.save_settings(settingsValues())
+      .then((saved) => { citeMode = saved.cite_path; settingsBox.close(); toast("設定を保存しました"); }).catch(showSettingsError);
   });
+  // whether this PC's .doc and .ppt read without Office as Office reads them: checked in the
+  // window, a file at a time through Word or PowerPoint, so it is followed while the dialog is open
+  let docTimer = 0;
+  const docState = $("#settings-doc-state");
+  const docCheck = (start) => api.doc_check(start).then((job) => {
+    clearTimeout(docTimer);
+    const button = $("#settings-doc-check");
+    button.disabled = Boolean(job.running);
+    if (!job.running && !job.result && !job.error) { docState.hidden = true; return; }
+    docState.hidden = false;
+    if (job.running) {
+      setText(docState, job.total ? `確かめています… ${fmt(job.done)} / ${fmt(job.total)} 件（Word・PowerPoint で 1 件ずつ読むため、数分かかることがあります）`
+        : "確かめるファイルを探しています…");
+      if (settingsBox.open) docTimer = setTimeout(() => docCheck(false), 1000);
+      return;
+    }
+    if (job.error) { setText(docState, job.error); return; }
+    const r = job.result;
+    const left = Object.values(r.to_office || {}).reduce((n, k) => n + k, 0);
+    const failedNote = r.office_failed.length ? `Office で開けなかったファイルが ${r.office_failed.length} 件あります。` : "";
+    setText(docState, `${fmt(r.total)} 件のうち ${fmt(r.checked)} 件を確かめました。`
+      + (r.differ.length ? `${r.differ.length} 件が Office と違って読めました。この項目はオフのままにしてください。`
+        : r.same ? `Office と同じに読めました（${fmt(r.same)} 件。Office に任せるもの ${fmt(left)} 件）。オンにしてかまいません。`
+        : "Office なしで読めるファイルはありませんでした。") + failedNote);
+  }).catch(showSettingsError);
+  $("#settings-doc-check").addEventListener("click", () => docCheck(true));
 
   // ---- state
   let data = null;

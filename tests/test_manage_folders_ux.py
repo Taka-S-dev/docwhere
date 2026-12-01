@@ -6,7 +6,13 @@ checked in its text and in the bridge methods it calls."""
 
 from __future__ import annotations
 
-from docwhere import manage
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from docwhere import background, doccheck, manage, notes
+from docwhere.index import Index
 
 JS = manage.MANAGE_JS
 BODY = manage.BODY
@@ -15,6 +21,38 @@ STYLE = manage.STYLE
 
 def _between(text: str, start: str, end: str) -> str:
     return text.split(start, 1)[1].split(end, 1)[0]
+
+
+@pytest.fixture
+def folder(tmp_path) -> Path:
+    root = tmp_path / "レシピ 集"  # a space and Japanese in the folder's name
+    (root / "パン").mkdir(parents=True)
+    (root / "soup.md").write_text("# スープ\n玉ねぎを炒める\n", encoding="utf-8")
+    (root / "パン" / "食パン.md").write_text("# 食パン\n強力粉を捏ねる\n", encoding="utf-8")
+    return root
+
+
+@pytest.fixture
+def db(tmp_path, folder) -> Path:
+    path = tmp_path / "db" / "index.db"
+    index = Index(path)
+    index.sync(folder)
+    index.close()
+    return path
+
+
+@pytest.fixture
+def queued(monkeypatch) -> list[Path]:
+    calls: list[Path] = []
+    monkeypatch.setattr(background, "request", lambda index, root: calls.append(Path(root)) or True)
+    return calls
+
+
+@pytest.fixture
+def api(db, queued) -> manage.ManageApi:
+    a = manage.ManageApi(db)
+    a._trusted = True
+    return a
 
 
 # ---- the words used
@@ -74,3 +112,71 @@ def test_marks_shown_only_in_colour_have_a_line_in_high_contrast_and_a_darker_li
         line = STYLE.split(rule, 1)[1].split("}", 1)[0]
         assert "var(--marker)" not in line, rule
     assert '"地図（保存していない変更あり）"' in JS  # the unsaved dot is said in the tab's name
+
+
+# ---- the settings dialog
+
+
+def test_the_custom_pdf_fields_are_a_fieldset_turned_off_on_auto():
+    settings = BODY.split('<dialog id="settings"')[1]
+    assert '<fieldset class="custom" id="settings-custom">' in settings
+    assert 'aria-disabled' not in settings and "pointer-events: none" not in STYLE  # Tab still reached them
+    assert '$("#settings-custom").disabled = mode === "auto";' in JS
+    assert "試す（直前の検索の 1 件目の PDF で開きます）" in settings
+    # and it does what it says: the last search's first PDF, not a hit chosen long ago
+    tried = _between(JS, '$("#settings-try").addEventListener("click", () => {', "});")
+    assert r"hits.find((x) => /\.pdf$/i.test(String(x.path)))" in tried and "activeHit" not in tried
+
+
+def test_every_setting_says_when_it_takes_effect():
+    settings = BODY.split('<dialog id="settings"')[1]
+    whens = settings.count('<small class="when">')
+    assert whens == 7  # the PDF app, the name, the caption, the source, .doc, pictures, the viewer
+    for said in ("反映: すぐ", "反映: 次の読み込みから", "反映: 次に開く読み取り画面から"):
+        assert said in settings
+
+
+def test_esc_in_the_settings_asks_before_dropping_changes():
+    cancel = _between(JS, 'settingsBox.addEventListener("cancel", (e) => {', "});")
+    assert "JSON.stringify(settingsValues()) === settingsAsOpened" in cancel
+    assert "e.preventDefault();" in cancel and '"変更を捨てますか？"' in cancel
+    assert "settingsAsOpened = JSON.stringify(settingsValues());" in JS
+
+
+def test_the_doc_check_is_a_button_not_a_command(api, db, folder, monkeypatch):
+    settings = BODY.split('<dialog id="settings"')[1]
+    assert "doc-check" not in settings.replace('class="hint doc-check"', "").replace('id="settings-doc-check"', "")
+    assert 'id="settings-doc-check"' in settings and "api.doc_check(start)" in JS
+    # nothing to check: said, not started
+    api.doc_check(True)
+    api._doc_thread.join(10)
+    job = api.doc_check()
+    assert job["running"] is False and "ありません" in job["error"]
+    # files of the index, checked through the same check as the command, with how far it went
+    (folder / "献立.doc").write_bytes(b"x")
+    index = Index(db)
+    with index.db:
+        index.db.execute("INSERT INTO files(key, path, mtime_ns, size, version) VALUES (?, ?, 0, 1, 1)",
+                         (str(folder / "献立.doc").lower(), str(folder / "献立.doc")))
+    index.close()
+    seen = []
+
+    def check(paths, total, progress=None):
+        seen.append((paths, total))
+        progress(1, 1)
+        return doccheck.Report(total=total, checked=1, same=1, to_office=Counter())
+
+    monkeypatch.setattr(doccheck, "check", check)
+    started = api.doc_check(True)
+    assert started["running"] is True
+    api._doc_thread.join(10)
+    job = api.doc_check()
+    assert seen == [([folder / "献立.doc"], 1)]
+    assert (job["running"], job["done"], job["total"], job["error"]) == (False, 1, 1, None)
+    assert job["result"]["same"] == 1 and job["result"]["differ"] == []
+
+
+def test_the_pdf_try_says_a_search_finding_a_pdf_is_needed(api):
+    api._results = (["x"], [{"path": r"C:\資料\メモ.md", "anchor": {}}])
+    with pytest.raises(ValueError, match="1 件目で試せます"):
+        api.try_pdf(r"C:\x.exe", "{file}", 1)
