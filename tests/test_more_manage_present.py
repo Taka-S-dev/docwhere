@@ -117,6 +117,49 @@ def test_a_page_that_cannot_be_signed_is_still_shown_and_the_reason_given(tmp_pa
     assert "was not signed" in err and "the key file is not yours" in err
 
 
+def test_while_a_page_for_the_window_is_made_the_window_may_be_told_what_is_slow(tmp_path, shown, monkeypatch):
+    from docwhere import window
+    from docwhere.viewer import EXPORT_NOTICE
+
+    said, during = [], []
+    monkeypatch.setattr(window, "notify", lambda db, text: said.append((db, text)))
+
+    def build(in_window):
+        during.append(EXPORT_NOTICE.get())
+        if EXPORT_NOTICE.get():
+            EXPORT_NOTICE.get()("Word を PDF にしています…")
+        return "<p/>"
+
+    db = tmp_path / "index.db"
+    present.show_page(db, build, "t", _options(), True)
+    present.show_page(db, build, "t", _options(browser=True), True)  # no window to tell
+    assert said == [(db, "Word を PDF にしています…")] and during[1] is None
+    assert EXPORT_NOTICE.get() is None  # only while the page is made
+
+
+def test_each_word_and_powerpoint_file_to_export_is_said_before_it_is_exported(tmp_path, monkeypatch):
+    from docwhere import rendition, viewer
+
+    for name in ("手順.docx", "説明.pptx", "済み.docx", "表.pdf"):
+        (tmp_path / name).write_bytes(b"x")
+    exported = {str(tmp_path / "済み.docx")}  # exported before: nothing to wait for
+    monkeypatch.setattr(rendition, "as_pdf", lambda path, cache, export=True: tmp_path / "x.pdf" if path in exported else None)
+    order = []
+    monkeypatch.setattr(viewer, "_paged", lambda hit, renditions, export=True: order.append(("paged", Path(hit["path"]).name)) or hit)
+    hits = [{"path": str(tmp_path / n)} for n in ("手順.docx", "表.pdf", "説明.pptx", "手順.docx", "済み.docx")]
+    token = viewer.EXPORT_NOTICE.set(lambda text: order.append(("said", text)))
+    try:
+        assert viewer._paged_all(hits, tmp_path / "renditions") == hits
+    finally:
+        viewer.EXPORT_NOTICE.reset(token)
+    assert order == [("said", "Word を PDF にしています…（2 件中 1 件）"), ("paged", "手順.docx"), ("paged", "表.pdf"),
+                     ("said", "PowerPoint を PDF にしています…（2 件中 2 件）"), ("paged", "説明.pptx"),
+                     ("paged", "手順.docx"), ("paged", "済み.docx")]
+    order.clear()
+    viewer._paged_all(hits[:1], tmp_path / "renditions")  # nobody to tell: nothing is looked up
+    assert order == [("paged", "手順.docx")]
+
+
 # ---- terms marked in a terminal
 
 

@@ -16,7 +16,7 @@ from docwhere.cli import main
 def no_window(monkeypatch):
     from docwhere import rendition, window
 
-    monkeypatch.setattr(rendition, "as_pdf", lambda path, cache: None)
+    monkeypatch.setattr(rendition, "as_pdf", lambda path, cache, export=True: None)
     monkeypatch.setattr(window, "show", lambda db, page: True)
 
 

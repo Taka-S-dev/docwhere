@@ -23,7 +23,7 @@ def no_window(monkeypatch):
     from docwhere import rendition, window
 
     shown = []
-    monkeypatch.setattr(rendition, "as_pdf", lambda path, cache: None)
+    monkeypatch.setattr(rendition, "as_pdf", lambda path, cache, export=True: None)
     monkeypatch.setattr(window, "show", lambda db, page: shown.append(Path(page)) or True)
     return shown
 

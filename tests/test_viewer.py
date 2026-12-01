@@ -11,7 +11,7 @@ def no_office_export(monkeypatch):
     """Word and PowerPoint renditions need Office; tests that want one install a fake."""
     from docwhere import rendition, window
 
-    monkeypatch.setattr(rendition, "as_pdf", lambda path, cache: None)
+    monkeypatch.setattr(rendition, "as_pdf", lambda path, cache, export=True: None)
     monkeypatch.setattr(window, "show", lambda db, page: True)  # no GUI in tests; see test_window
     monkeypatch.setattr(window, "available", lambda: True)
 
@@ -270,7 +270,7 @@ def test_word_hit_is_shown_from_its_pdf_rendition(docs, tmp_path, capsys, monkey
         "<h2>config コマンド</h2><p>config は設定ファイルを読み込み、値を検証する。</p><p>--force 検証エラーを無視する</p>",
     )
     doc.save(fake)
-    monkeypatch.setattr(rendition, "as_pdf", lambda path, cache: fake if path.endswith(".docx") else None)
+    monkeypatch.setattr(rendition, "as_pdf", lambda path, cache, export=True: fake if path.endswith(".docx") else None)
 
     _search(docs, tmp_path, capsys, monkeypatch, "config", "--ext", "docx", "--per-file", "1")
     html = _view(capsys, "1", "--quote=--force")

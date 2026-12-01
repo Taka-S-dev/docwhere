@@ -13,6 +13,7 @@ import html
 import json
 import time
 import unicodedata
+from contextvars import ContextVar
 from pathlib import Path
 
 from docwhere.index import Index
@@ -322,7 +323,7 @@ def build_html(
 
     renditions = index.path.with_name("renditions")
     excerpts = Excerpts(renditions) if cut_excerpts else None
-    hits = [_paged(hit, renditions) for hit in hits]
+    hits = _paged_all(hits, renditions)
     cards_by_path: dict[str, dict] = {}  # each file is shown once, in the card of its first hit
     for hit in hits:
         cards_by_path.setdefault(hit["path"], hit)
@@ -608,6 +609,39 @@ def _paged(hit: dict, renditions: Path, export: bool = True) -> dict:
         page = page_with(pdf, _plain(hit["anchor"].get("text", ""))) or page_with(pdf, hit["title"]) or 1
     return {**hit, "pdf": str(pdf), "rendered_from": ext, "anchor": {**hit["anchor"], "page": page},
             "location": hit["location"] or f"p.{page}"}
+
+
+# Called with a sentence for the user while a page is made, when a step of it is slow (Office
+# exporting a file); set by whoever shows the page (see present.show_page), None otherwise.
+EXPORT_NOTICE: ContextVar = ContextVar("export_notice", default=None)
+EXPORT_APPS = {".doc": "Word", ".docx": "Word", ".docm": "Word", ".ppt": "PowerPoint", ".pptx": "PowerPoint", ".pptm": "PowerPoint"}
+
+
+def _paged_all(hits: list[dict], renditions: Path) -> list[dict]:
+    """``_paged`` for each hit, saying before each file Office must export first that it is
+    exported (see EXPORT_NOTICE): that takes seconds a file, and the page on screen would
+    otherwise sit there as if nothing had been asked."""
+    from docwhere.rendition import SLIDE_EXTS, WORD_EXTS, as_pdf
+
+    notice = EXPORT_NOTICE.get()
+    waiting: list[str] = []
+    if notice is not None:
+        for path in dict.fromkeys(h["path"] for h in hits):
+            if Path(path).suffix.lower() in WORD_EXTS | SLIDE_EXTS and as_pdf(path, renditions, export=False) is None \
+                    and Path(path).is_file():
+                waiting.append(path)
+    out = []
+    for hit in hits:
+        if hit["path"] in waiting:
+            at = waiting.index(hit["path"]) + 1
+            waiting[at - 1] = ""  # said once
+            app = EXPORT_APPS.get(Path(hit["path"]).suffix.lower(), "Office")
+            try:
+                notice(f"{app} を PDF にしています…（{len(waiting)} 件中 {at} 件）" if len(waiting) > 1 else f"{app} を PDF にしています…")
+            except Exception:
+                pass  # saying it is a courtesy: the page is made all the same
+        out.append(_paged(hit, renditions))
+    return out
 
 
 def _plain(line: str) -> str:

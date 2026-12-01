@@ -4,6 +4,7 @@ opened in the docwhere window or the browser."""
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import sys
 from pathlib import Path
@@ -32,10 +33,14 @@ def show_page(db: Path, build, title: str, options, open_it: bool) -> str:
     window or the browser; returns the saved page's path."""
     from docwhere import window
     from docwhere.opener import start_file
-    from docwhere.viewer import save_view
+    from docwhere.viewer import EXPORT_NOTICE, save_view
 
     in_window = open_it and not options.browser and window.mode(db) == "window" and window.available()
-    page = build(in_window)
+    said = EXPORT_NOTICE.set(functools.partial(window.notify, db) if in_window else None)
+    try:
+        page = build(in_window)
+    finally:
+        EXPORT_NOTICE.reset(said)
 
     def sign(path: Path) -> None:
         try:
