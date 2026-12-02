@@ -33,6 +33,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
+from docwhere import appid
 from docwhere.settings import (
     CITE_MODES,
     cite_mode,
@@ -1257,6 +1258,7 @@ def run(db: Path, page: Path) -> None:
     previous = _foreground()  # where the user is typing: the window must not keep the keys from it
     api = Api(db)
     api._pinned = bool(settings.get("pinned"))
+    appid.identify()  # on the taskbar as docwhere, under the shortcut's icon, not as Python
     window = webview.create_window(
         title(db), url=page.resolve().as_uri(), js_api=api,
         width=geometry.get("width", DEFAULT_SIZE[0]), height=geometry.get("height", DEFAULT_SIZE[1]),
@@ -1368,7 +1370,7 @@ def run(db: Path, page: Path) -> None:
     window.events.closing += closing.set
     threading.Thread(target=serve, daemon=True).start()
     try:
-        webview.start(private_mode=True, gui="edgechromium", storage_path=str(fresh_storage(db)))
+        webview.start(private_mode=True, gui="edgechromium", storage_path=str(fresh_storage(db)), icon=str(appid.ICON))
     finally:
         closing.set()
         listener.close()

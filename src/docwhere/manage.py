@@ -26,7 +26,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from docwhere import background, notes
+from docwhere import appid, background, notes
 from docwhere.index import MIN_FREE_BYTES, SKIP_DIRS, Index, path_key, prefix_of
 from docwhere.model import display_lines
 from docwhere.settings import load_settings, private, save_settings
@@ -1827,6 +1827,7 @@ def run(db: Path, tab: str = "folders", query: dict | None = None) -> None:
     exact = viewer_window.saved_rect(saved) is not None  # see viewer_window.restore_placement
     api = ManageApi(db)
     api._tab = tab if tab in TAB_TITLES else "folders"
+    appid.identify()  # on the taskbar as docwhere, under the shortcut's icon, not as Python
     win = webview.create_window(
         f"{viewer_window.title(db)} - {TAB_TITLES.get(tab, TAB_TITLES['folders'])}", url=page.as_uri() + (f"#{tab}" if tab in TABS[1:] else ""), js_api=api,
         width=geometry.get("width", DEFAULT_SIZE[0]), height=geometry.get("height", DEFAULT_SIZE[1]),
@@ -1953,7 +1954,8 @@ def run(db: Path, tab: str = "folders", query: dict | None = None) -> None:
     win.events.closing += on_closing
     threading.Thread(target=serve, daemon=True).start()
     try:
-        webview.start(private_mode=True, gui="edgechromium", storage_path=str(viewer_window.fresh_storage(db, STORAGE)))
+        webview.start(private_mode=True, gui="edgechromium", storage_path=str(viewer_window.fresh_storage(db, STORAGE)),
+                      icon=str(appid.ICON))
     finally:
         closing.set()
         listener.close()

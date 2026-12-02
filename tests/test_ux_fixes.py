@@ -122,3 +122,14 @@ def test_the_windows_say_in_japanese_why_a_file_cannot_be_opened(tmp_path):
     with pytest.raises(PermissionError, match="PDF ではありません"):
         window.allowed(tmp_path / "index.db", str(tmp_path / "a.docx"), renditions=False, pdf_only=True)
     assert "bridge unavailable" not in manage.MANAGE_JS and "bridge unavailable" not in viewer.APP_JS
+
+
+def test_both_windows_show_on_the_taskbar_as_docwhere_with_its_icon():
+    import inspect
+
+    from docwhere import appid, window
+
+    for source in (inspect.getsource(window.run), inspect.getsource(manage.run)):
+        assert source.index("appid.identify()") < source.index("webview.create_window(")
+        assert "icon=str(appid.ICON)" in source
+    assert appid.ICON.is_file()
