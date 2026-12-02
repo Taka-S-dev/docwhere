@@ -74,7 +74,7 @@ def render_page(
 
     if source is not None:
         if not 1 <= page_no <= source.page_count:
-            raise LookupError(f"{Path(path).name} has no page {page_no}")
+            raise LookupError(f"{Path(path).name} に {page_no} ページ目はありません")
         doc = pymupdf.open()
         doc.insert_pdf(source, from_page=page_no - 1, to_page=page_no - 1, links=False)
         page_no = 1
@@ -82,7 +82,7 @@ def render_page(
         doc = pymupdf.open(path)
     with doc:
         if not 1 <= page_no <= doc.page_count:
-            raise LookupError(f"{Path(path).name} has no page {page_no}")
+            raise LookupError(f"{Path(path).name} に {page_no} ページ目はありません")
         page = doc[page_no - 1]
         quote_rects = _find(page, quotes)
         partial_rects = _find(page, partial)
@@ -2178,7 +2178,7 @@ APP_JS = r"""(() => {
       if (window.pywebview && window.pywebview.api && window.pywebview.api.page) return window.pywebview.api;
       await new Promise((r) => setTimeout(r, 50));
     }
-    throw new Error("bridge unavailable");
+    throw new Error("この画面からは操作できません（窓を開き直してください）");
   };
   // what: the whole sentence, e.g. "ファイルを開けませんでした"
   const failed = (what) => (e) => toast(`${what}: ${(e && e.message) || e}`, true);

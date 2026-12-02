@@ -2352,7 +2352,7 @@ MANAGE_JS = r"""(() => {
       if (window.pywebview && window.pywebview.api && window.pywebview.api.overview) { api = window.pywebview.api; return; }
       await new Promise((r) => setTimeout(r, 50));
     }
-    throw new Error("bridge unavailable");
+    throw new Error("この画面からは操作できません（窓を開き直してください）");
   })();
   const reason = (e) => String((e && e.message) || e || "").replace(/^[A-Za-z]+Error:\s*/, "");
 

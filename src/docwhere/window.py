@@ -809,10 +809,10 @@ def allowed(db: Path, path: str, renditions: bool, pdf_only: bool = False) -> No
     from docwhere.index import Index, path_key
 
     if not path:
-        raise PermissionError("no file given")
+        raise PermissionError("ファイルが指定されていません")
     resolved = Path(path).resolve()
     if pdf_only and resolved.suffix.lower() != ".pdf":
-        raise PermissionError("not a PDF")
+        raise PermissionError("PDF ではありません")
     if renditions and resolved.parent == db.with_name("renditions").resolve():
         return
     index = Index(db)
@@ -821,7 +821,7 @@ def allowed(db: Path, path: str, renditions: bool, pdf_only: bool = False) -> No
     finally:
         index.close()
     if known is None:
-        raise PermissionError("not an indexed file")
+        raise PermissionError("この資料は今のインデックスにありません（移動や名前の変更のあと読み直された可能性があります）")
 
 
 def own_window() -> int | None:
