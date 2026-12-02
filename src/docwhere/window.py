@@ -588,7 +588,8 @@ class Api:
     @bridge_method
     def zoom(self) -> dict:
         """The page size last chosen in the viewer: {"mode": "width" | "fit", "scale": float}."""
-        saved = load_settings(self._db).get("zoom") or {}
+        saved = load_settings(self._db).get("zoom")
+        saved = saved if isinstance(saved, dict) else {}
         mode = saved.get("mode") if saved.get("mode") in ("width", "fit") else "width"
         try:
             scale = min(MAX_ZOOM, max(MIN_ZOOM, float(saved.get("scale", 1.0))))
@@ -748,6 +749,8 @@ def history_neighbours(views: Path, name: str) -> tuple[dict | None, dict | None
     try:
         history = json.loads((views / "history.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return None, None
+    if not isinstance(history, list):
         return None, None
     entries = [{"file": str(h.get("file", "")), "title": str(h.get("title", ""))[:200]} for h in history if isinstance(h, dict)]
     entries = [e for e in entries if VIEW_NAME.fullmatch(e["file"]) and (views / e["file"]).exists()]
