@@ -90,8 +90,15 @@ def link_for(path: str, anchor: dict | None, quote: str = "", title: str | None 
         params.append(("title", title))
     for term in [norm(t)[:LIMITS["term"]] for t in terms if norm(t)][:MAX_TERMS]:
         params.append(("term", term))
-    query = "&".join(f"{k}={encode(v, safe='')}" for k, v in params)
-    return f"{SCHEME}://{HOST}?{query}"
+
+    def joined() -> str:
+        return f"{SCHEME}://{HOST}?" + "&".join(f"{k}={encode(v, safe='')}" for k, v in params)
+
+    # a link longer than parse_link takes would never open: what is only marked or shown goes first
+    for optional in ("term", "title", "heading"):
+        while len(joined()) > MAX_URL and any(k == optional for k, _ in params):
+            params.pop(max(i for i, (k, _) in enumerate(params) if k == optional))
+    return joined()
 
 
 def place_of(anchor: dict) -> dict:
