@@ -754,7 +754,7 @@ def _ids(index: Index, sql: str, args: list, deadline: float) -> tuple[list[int]
 def _rows(index: Index, sql: str, args: list, deadline: float) -> tuple[list[tuple], bool]:
     """The rows ``sql`` yields until ``deadline``; True when it was stopped there, the rest not seen."""
     rows: list[tuple] = []
-    index.db.set_progress_handler(lambda: time.monotonic() > deadline, 20000)
+    index.db.set_progress_handler(lambda: time.monotonic() >= deadline, 20000)
     try:
         for r in index.db.execute(sql, args):
             rows.append(tuple(r))

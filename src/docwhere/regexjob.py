@@ -55,7 +55,7 @@ def main() -> None:
     deadline = time.monotonic() + job["seconds"]
     out = sys.stdout
     for key, text, title in _items(job):
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:  # a budget of 0 is spent at once, whatever the clock's tick
             out.write(json.dumps(["end", "deadline"]) + "\n")
             return
         found = [_found(p, text) for p in patterns]
