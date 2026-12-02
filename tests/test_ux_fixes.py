@@ -23,6 +23,13 @@ def api(tmp_path, monkeypatch):
     return a
 
 
+def test_a_folder_that_cannot_be_reached_cannot_be_rebuilt_or_opened():
+    # rebuilding forgets what was read of the folder, then finds nothing to read again
+    js = manage.MANAGE_JS
+    assert 'text: "作り直す", disabled: !root.exists' in js
+    assert 'text: "エクスプローラーで開く", disabled: !root.exists' in js
+
+
 def test_the_first_p_goes_to_the_last_piece_of_evidence_and_the_first_n_to_the_first():
     assert "evAt = evAt < 0 ? (step > 0 ? 0 : evidence.length - 1)" in viewer.APP_JS
 
@@ -39,6 +46,16 @@ def test_a_number_clicked_after_the_page_was_turned_turns_it_back_and_goes_there
 
 def test_home_is_described_as_what_it_does():
     assert '["Home", "検索で開いたページに戻る"]' in viewer.APP_JS
+
+
+def test_the_folder_list_is_put_back_only_when_its_rows_changed():
+    js = manage.MANAGE_JS
+    assert "if (!same) list.replaceChildren(...order);" in js
+
+
+def test_a_window_out_of_sight_looks_less_often_and_catches_up_when_shown():
+    js = manage.MANAGE_JS
+    assert "document.hidden && !requested.size" in js and 'addEventListener("visibilitychange"' in js
 
 
 def test_the_windows_say_in_japanese_why_a_file_cannot_be_opened(tmp_path):

@@ -2617,7 +2617,8 @@ MANAGE_JS = r"""(() => {
   const removeExclude = (root, pattern, quiet) => api.remove_exclude(root.path, pattern).then(() => {
     if (!quiet) {
       toast(`「${pattern}」の除外をやめました。次の更新から検索に含めます`, {
-        label: "元に戻す", run: () => api.add_exclude(root.path, pattern).then(() => refresh()) });
+        label: "元に戻す", run: () => api.add_exclude(root.path, pattern).then(() => refresh().then(() => queueCheck(root.path)))
+          .catch(failed("除外し直せませんでした")) });
     }
     refresh().then(() => queueCheck(root.path));
   }).catch(failed("除外をやめられませんでした"));
@@ -2778,8 +2779,13 @@ MANAGE_JS = r"""(() => {
       h("section", {}, h("h3", { text: "操作" }), h("div", { class: "ops" },
         h("button", { type: "button", class: "btn", text: "今すぐ更新", disabled: Boolean(statusOf(root).busy) || !root.exists,
           onclick: () => update([root.path]) }),
-        h("button", { type: "button", class: "btn", text: "エクスプローラーで開く", onclick: () => reveal(root.path) }),
-        h("button", { type: "button", class: "btn", text: "作り直す", onclick: () => rebuild(root) }),
+        // a folder not reachable now (a drive or share not connected): rebuilding it would forget
+        // everything read of it and find nothing to read again
+        h("button", { type: "button", class: "btn", text: "エクスプローラーで開く", disabled: !root.exists,
+          onclick: () => reveal(root.path) }),
+        h("button", { type: "button", class: "btn", text: "作り直す", disabled: !root.exists,
+          title: root.exists ? "" : "フォルダが見つからないため作り直せません。つながってから押してください。前回読んだ内容は検索に使えます",
+          onclick: () => rebuild(root) }),
         h("button", { type: "button", class: "btn danger", text: "インデックスから外す", onclick: () => forget(root) }))),
     );
     if (hadFocus) input.focus();
@@ -2949,7 +2955,10 @@ MANAGE_JS = r"""(() => {
         h("div", { class: "pill-cell" }, h("span", { class: "pill queued", text: "順番待ち" })), h("span"))));
     }
     for (const key of rows.keys()) if (!keep.has(key)) rows.delete(key);
-    list.replaceChildren(...order);
+    // put back only when the rows changed: moving a row out and in again drops the keyboard focus
+    // inside it and makes a screen reader read the list again, at every look (every few seconds)
+    const same = order.length === list.children.length && order.every((el, i) => list.children[i] === el);
+    if (!same) list.replaceChildren(...order);
 
     const tops = data.roots.filter((r) => !r.parent);  // inner folders' files are counted in their outer folder
     const files = tops.reduce((n, r) => n + r.files, 0);
@@ -4484,10 +4493,14 @@ MANAGE_JS = r"""(() => {
   // for every folder; the map and search tabs only for the reading (see tick)
   let timer = 0;
   let toldUnreadable = false;  // said once, not at every look while the index cannot be read
+  const HIDDEN_POLL = 15000;  // ms: a window out of sight looks now and then, not every second
   const schedule = () => {
     clearTimeout(timer);
-    timer = setTimeout(tick, requested.size ? 500 : data && data.reader ? 1000 : 4000);
+    const quiet = document.hidden && !requested.size && !searchAfterUpdate;
+    timer = setTimeout(tick, quiet ? HIDDEN_POLL : requested.size ? 500 : data && data.reader ? 1000 : 4000);
   };
+  // back in sight: what changed meanwhile is shown at once
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { clearTimeout(timer); tick(); } });
   const tick = async () => {
     if (tab === "folders" || !data || requested.size || searchAfterUpdate) { await refresh(); return; }
     clearTimeout(timer);
