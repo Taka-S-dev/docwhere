@@ -1819,7 +1819,7 @@ a.ev-no:hover, a.ev-no:focus-visible { outline: 2px solid var(--blue); outline-o
 mark.same { background: var(--marker-soft); }
 mark.diff { background: transparent; color: var(--warn); font-weight: 700; text-decoration: underline wavy var(--warn); text-underline-offset: 3px; }
 mark.diff.gap::after { content: "▲"; font-size: 10px; }
-.legend { margin: 6px 0 0; display: flex; gap: 12px; color: var(--muted); font-size: 12px; }
+.legend { margin: 6px 0 12px; display: flex; gap: 12px; color: var(--muted); font-size: 12px; }
 .note-line { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
 blockquote.under { margin: 8px 0 0; color: var(--ink); font-size: 14px; }
 .flash { animation: flash 1.2s ease-out; }
@@ -2023,7 +2023,7 @@ body.zoom-fit .page-img img { width: auto; height: 100%; }
 .trail .crumb-link { border: 0; background: none; padding: 0 2px; color: var(--blue); font-size: 13px; }
 .trail .crumb-link:hover { text-decoration: underline; }
 .jump { display: inline-flex; gap: 4px; margin: 0; }
-.jump input { width: 5.5em; padding: 3px 6px; font: inherit; font-size: 13px; color: var(--ink); background: var(--bg);
+.jump input { width: 8em; padding: 3px 6px; font: inherit; font-size: 13px; color: var(--ink); background: var(--bg);
   border: 1px solid var(--rule); border-radius: 4px; }
 dialog#toc { width: min(720px, 94vw); height: min(80vh, 900px); padding: 0; color: var(--ink); background: var(--surface);
   border: 1px solid var(--rule); border-radius: 8px; }
@@ -2047,9 +2047,10 @@ dialog#toc::backdrop { background: rgba(0, 0, 0, .45); }
 .qnav { position: fixed; right: 12px; bottom: 12px; z-index: 25; display: flex; flex-wrap: wrap; gap: 4px; padding: 5px;
   max-width: calc(100vw - 24px); background: var(--surface); border: 1px solid var(--rule); border-radius: 8px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
-.qnav { opacity: .45; transition: opacity .15s; }  /* over the page: faint until reached for */
+.qnav { opacity: .85; transition: opacity .15s; }  /* over the page: a little faint, still readable */
 .qnav:hover, .qnav:focus-within { opacity: 1; }
 body { padding-bottom: 56px; }  /* the end of the page is not left under the bar */
+html { scroll-padding-bottom: 64px; }  /* nor what a jump or Tab brings into view */
 .qnav button { padding: 2px 8px; font-size: 12px; }
 .qnav button:disabled { opacity: .4; cursor: default; }
 .ev-pop { position: fixed; z-index: 40; width: min(420px, 92vw); padding: 10px 12px; color: var(--ink); background: var(--surface);
@@ -2867,7 +2868,8 @@ APP_JS = r"""(() => {
     return box.top < innerHeight * 0.6 && box.bottom > innerHeight * 0.3;
   });
   document.addEventListener("keydown", (event) => {
-    if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+    const typing = event.target.closest("input, textarea, select, [contenteditable]") || document.querySelector("dialog[open]");
+    if (!typing && event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
       goQuestion(event.key === "ArrowLeft" ? "older" : "newer");
       return;
@@ -2902,10 +2904,21 @@ APP_JS = r"""(() => {
     const go = () => { place.scrollIntoView({ block: "center" }); flash(place.classList.contains("spot") ? place : ev); };
     if (reader && reader.moved()) { reader.home(); setTimeout(go, 400); } else go();
   };
+  // the frame of a page turned to another is hidden, so a plain jump to it would go nowhere
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest && event.target.closest('a[href^="#ev"]');
+    const no = link && /^#ev(\d+)-spot$/.exec(link.getAttribute("href") || "");
+    const spot = no && document.getElementById(`ev${no[1]}-spot`);
+    const page = spot && spot.closest("figure.page");
+    if (!page || !page.classList.contains("moved")) return;
+    const ev = evidenceOf(no[1]);
+    if (!ev) return;
+    event.preventDefault();
+    goTo(ev);
+  });
   const stepEvidence = (step) => {
     if (!evidence.length) return;
-    evAt = (evAt + step + evidence.length) % evidence.length;
-    if (evAt < 0) evAt = 0;
+    evAt = evAt < 0 ? (step > 0 ? 0 : evidence.length - 1) : (evAt + step + evidence.length) % evidence.length;
     goTo(evidence[evAt]);
     toast(`根拠 ${evidence[evAt].dataset.ev} / ${evidence.length}（${evidence[evAt].dataset.status}）`);
   };
@@ -3001,7 +3014,7 @@ APP_JS = r"""(() => {
   };
   const KEYS = [
     ["n / p", "次 / 前の根拠へ（ページの枠の位置へ移動）"], ["c", "今の根拠を出典つきでコピー"],
-    ["← / →", "画面の中のページをめくる"], ["Backspace", "参照元のページに戻る"], ["Home", "最初のページに戻る"],
+    ["← / →", "画面の中のページをめくる"], ["Backspace", "参照元のページに戻る"], ["Home", "検索で開いたページに戻る"],
     ["+ / − / 0", "拡大 / 縮小 / 100%"], ["Alt+← / Alt+→", "前 / 次の質問"], ["Esc", "メッセージや一覧を閉じる"], ["?", "このキーの一覧"],
   ];
   const showKeys = () => {
