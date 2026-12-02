@@ -563,7 +563,8 @@ class ManageApi:
 
         if not terms:
             keep([], [])
-            return {"hits": [], "terms": [], "exclude": exclude}
+            # only words to leave out (-旧版) or an empty phrase: nothing to look for
+            return {"hits": [], "terms": [], "exclude": exclude, "roots": [], "total": 0, "no_terms": True}
         scope = str(query.get("scope") or "")
         index = self._index()
         try:
@@ -2173,7 +2174,8 @@ mark { color: inherit; background: var(--marker-soft); border-radius: 2px; }
 body.opening, body.opening * { cursor: progress; }
 #toast button { padding: 3px 10px; border: 1px solid currentColor; border-radius: 6px; background: transparent;
   color: inherit; cursor: pointer; }
-#toast.error { background: var(--warn); color: var(--surface); }  /* stays until closed: it says what did not happen */
+#toast.error { background: var(--warn); color: var(--surface); flex-wrap: wrap; }  /* stays until closed: it says what did not happen */
+#toast .toast-also { flex-basis: 100%; font-size: 12px; }  /* news that came while an error was showing */
 #toast button.toast-close { border-color: transparent; padding: 3px 8px; }
 dialog#confirm, dialog#settings { width: min(480px, 92vw); padding: 0; color: var(--ink); background: var(--surface);
   border: 1px solid var(--rule); border-radius: 10px; }
@@ -2364,6 +2366,13 @@ MANAGE_JS = r"""(() => {
     return `${d.getMonth() + 1}/${d.getDate()} ${two(d.getHours())}:${two(d.getMinutes())}`; };
   // what went wrong stays until it is closed: it is read when one looks back, not only at once
   const toast = (message, action, error = false) => {
+    if (!error && !action && !toastBox.hidden && toastBox.classList.contains("error")) {
+      // an error still showing is not replaced by news after it: the news goes under it for a moment
+      const line = h("span", { class: "toast-also", text: message });
+      toastBox.append(line);
+      setTimeout(() => line.remove(), 4000);
+      return;
+    }
     toastBox.replaceChildren(h("span", { text: message }));
     toastBox.classList.toggle("error", error);
     toastBox.setAttribute("role", error ? "alert" : "status");
@@ -3290,7 +3299,7 @@ MANAGE_JS = r"""(() => {
     settleTimer = setTimeout(() => {
       if (mine !== searchSeq || !results) return;
       $("#search-live").textContent = results.error ? results.error : results.total
-        ? `${fmt(results.total)} ${switches.name.checked ? "件" : "か所"}見つかりました` : "見つかりません";
+        ? `${fmt(results.total)} ${switches.name.checked ? "件" : "か所"}${results.pooled ? "以上" : ""}見つかりました` : "見つかりません";
       if (results.error) return;
       if (results.total) rememberSoon();
       else askRelax(mine);
@@ -4268,7 +4277,8 @@ MANAGE_JS = r"""(() => {
     if (results.missing) notes.push(`地図のこの種類のうち ${results.missing} フォルダはインデックスにないため、探していません。`);
     if (results.exclude && results.exclude.length) notes.push(`除外: ${results.exclude.join("、")}`);
     notes.push(...(results.hints || []));
-    if (!results.hits.length && !results.roots.length) notes.push("探すフォルダがありません。フォルダのタブで追加してください。");
+    if (results.no_terms) notes.push("除外する語だけでは探せません。探す語を 1 つ以上入れてください。");
+    else if (!results.hits.length && !results.roots.length) notes.push("探すフォルダがありません。フォルダのタブで追加してください。");
     else if (!results.total) notes.push(relaxNote());
     const said = notes.filter(Boolean);
     if (said.length) { note.hidden = false; note.replaceChildren(...said.map((t) => (typeof t === "string" ? h("span", { text: t }) : t))); }
@@ -4614,14 +4624,14 @@ MANAGE_JS = r"""(() => {
   document.addEventListener("keydown", (e) => {
     const modal = $("#confirm").open || $("#settings").open;
     const typing = e.target.closest("input, textarea, [contenteditable]") || modal;
-    if (e.key === "s" && e.ctrlKey && tab === "map") { e.preventDefault(); saveMap(); return; }
+    if (letter(e, "s") && e.ctrlKey && tab === "map" && !modal) { e.preventDefault(); saveMap(); return; }
     // Ctrl+1, 2, 3: the tabs, in their order
     const nth = { 1: "folders", 2: "map", 3: "search" }[(/^Digit(\d)$/.exec(e.code) || [])[1] || e.key];
     if (nth && e.ctrlKey && !e.altKey && !e.shiftKey && !modal && !composing(e)) { e.preventDefault(); showTab(nth); return; }
     if (tab === "search" && !modal && !composing(e) && !e.defaultPrevented) {
-      if (!(e.key === "/" && !e.ctrlKey) && !(e.key === "f" && e.ctrlKey)) { searchKeys(e); return; }
+      if (!(e.key === "/" && !e.ctrlKey) && !(letter(e, "f") && e.ctrlKey)) { searchKeys(e); return; }
     }
-    if ((e.key === "/" && !typing) || (e.key === "f" && e.ctrlKey)) {
+    if ((e.key === "/" && !typing) || (letter(e, "f") && e.ctrlKey && !modal)) {
       const box = tab === "map" ? $("#map-filter-box") : tab === "search" ? $("#search-bar-box") : $("#filter-box");
       const input = tab === "map" ? mapFilter : tab === "search" ? q : filterInput;
       if (box.hidden) return;
