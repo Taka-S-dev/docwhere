@@ -74,6 +74,8 @@ def extract(path: Path) -> list[Chunk]:
         glyphs = _Glyphs()
         chunks = _by_bookmarks(doc, toc, textless, glyphs) if toc else _by_layout(doc, textless, glyphs)
         if not chunks and doc.page_count:
+            if doc.is_repaired:  # cut off or corrupt: OCR would not help, a good copy would
+                raise ValueError("damaged PDF (it had to be repaired to open, and no text could be read from it)")
             raise ValueError("no text layer (scanned PDF? OCR it first)")
         # pages scanned into a PDF that has text elsewhere: nothing on them can be found, and
         # nothing else says so (a blank page has no picture either, and is not counted)

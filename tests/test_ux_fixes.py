@@ -60,6 +60,29 @@ def test_home_is_described_as_what_it_does():
     assert '["Home", "検索で開いたページに戻る"]' in viewer.APP_JS
 
 
+def test_a_pdf_cut_off_half_way_is_said_to_be_damaged_not_to_need_ocr(tmp_path):
+    import pymupdf
+
+    from docwhere.index import _extract_job
+
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "knead the dough for ten minutes")
+    data = doc.tobytes()
+    cut = tmp_path / "cut.pdf"
+    for size in range(len(data) // 3, len(data), 16):  # a cut that still opens, repaired, with its page
+        cut.write_bytes(data[:size])
+        try:
+            with pymupdf.open(cut) as opened:
+                if opened.is_repaired and opened.page_count and not opened[0].get_text().strip():
+                    break
+        except Exception:
+            continue
+    else:
+        pytest.fail("no cut of the PDF opens as a repaired, textless file")
+    chunks, error, *_ = _extract_job(str(cut))
+    assert chunks == [] and "damaged PDF" in error and "OCR" not in error
+
+
 def test_the_folder_list_is_put_back_only_when_its_rows_changed():
     js = manage.MANAGE_JS
     assert "if (!same) list.replaceChildren(...order);" in js
