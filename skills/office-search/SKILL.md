@@ -302,6 +302,10 @@ Quick mode must not guess. Escalate to thorough on your own, or answer with an e
    `unlisted` names folders that could not be listed just now (no permission, a network share
    that dropped): what was read of them before is still searched, new files in them are not.
    Name them in the answer the same way.
+   `unreachable` names indexed folders that could not be reached at all (a drive or share not
+   connected): nothing in them was searched. Name them, and never say every folder was searched.
+   `disk_low` is set when the drive holding the index is nearly full (`free_gb`): new and changed
+   files are not read until space is freed. Say so in one line when it is set.
    Likewise `excludes`: the patterns that applied to the searched folders, each with
    `left_out`, the folders and files it kept out of this search (see `references/exclude.md`).
    When any `left_out` is above zero, end the answer with one line saying so —

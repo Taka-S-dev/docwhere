@@ -287,11 +287,13 @@ def cmd_search(args) -> int:
     # Without --in the folders already in the index are searched, not the folder the command is
     # typed in: that one would be read and kept in the index for good, whatever it is.
     roots = args.roots
+    unreachable: list[str] = []
     if not roots:
         indexed = [Path(p) for p in index.root_paths() if index.enclosing(path_key(p)) is None]
         roots = [p for p in indexed if p.is_dir()]
         for p in indexed:
             if not p.is_dir():  # a share not connected now: said, not passed over as if searched
+                unreachable.append(str(p))
                 print(f"not searched, not reachable now: {p}", file=sys.stderr)
         if not roots and indexed:
             raise LookupError("no folder to search: none of the indexed folders can be reached now")
@@ -416,6 +418,10 @@ def cmd_search(args) -> int:
             "timed_out": [p for u in updates for p in u.timed_out],
             # folders that could not be listed just now: not searched for new files, the answer may be there
             "unlisted": [p for u in updates for p in u.unlisted],
+            # indexed folders not reachable now (a drive or share not connected): not searched at all
+            "unreachable": unreachable,
+            # the drive holding the index is nearly full: new and changed files are not read
+            "disk_low": None if (free := index.disk_low()) is None else {"free_gb": round(free / 2**30, 1)},
             "excludes": excludes,
             "excluded_roots": [
                 {"root": str(Path(r).resolve()), "set_on": u.excluded_by[0], "pattern": u.excluded_by[1]}
