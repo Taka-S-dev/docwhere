@@ -47,6 +47,22 @@ def load(db: Path) -> dict:
         text = f.read()
     header: list[str] | None = None
     items: list[dict] = []
+
+    def add(record: str) -> None:
+        nonlocal header
+        # every row of it: a lone " written by hand inside a value (6" の型) is no quoted
+        # field, so lines joined while waiting for its end are each a row of their own
+        for row in csv.reader(io.StringIO(record)):
+            if not row:
+                continue
+            if header is None:
+                header = [h.strip() for h in row]
+                continue
+            cells = {name: (row[i] if i < len(row) else "") for i, name in enumerate(header)}
+            if len(row) > len(header):  # values past the header: kept under numbered names
+                cells.update({f"_{i}": v for i, v in enumerate(row[len(header):], len(header))})
+            items.append({"cells": cells})
+
     pending = ""
     for line in text.splitlines(keepends=True):
         if not pending and line.lstrip().startswith("#"):
@@ -56,16 +72,10 @@ def load(db: Path) -> dict:
         if pending.count('"') % 2:  # a quoted field goes on to the next line
             continue
         record, pending = pending, ""
-        if not record.strip():
-            continue
-        row = next(csv.reader(io.StringIO(record)))
-        if header is None:
-            header = [h.strip() for h in row]
-            continue
-        cells = {name: (row[i] if i < len(row) else "") for i, name in enumerate(header)}
-        if len(row) > len(header):  # values past the header: kept under numbered names
-            cells.update({f"_{i}": v for i, v in enumerate(row[len(header):], len(header))})
-        items.append({"cells": cells})
+        if record.strip():
+            add(record)
+    if pending.strip():  # a quote never closed: the rows after it are kept, not dropped
+        add(pending)
     header = header or list(FIELDS)
     return {"path": str(path), "version": version, "header": header, "items": items}
 
