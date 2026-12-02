@@ -598,6 +598,19 @@ class Api:
         return {"older": older, "newer": newer, "scroll": self._scroll.get(str(name), 0)}
 
     @bridge_method
+    def search_in_window(self, terms: str) -> bool:
+        """Open the index window's search tab with ``terms`` typed in and searched, to look further
+        with the words of this answer. The window may take seconds to start: not waited for."""
+        from docwhere import manage
+
+        text = " ".join(str(terms or "").split())[:500]
+        if not text:
+            raise ValueError("検索語がありません")
+        threading.Thread(target=manage.open_manager, args=(self._db, "search", {"text": text, "scope": ""}),
+                         daemon=True).start()
+        return True
+
+    @bridge_method
     def remember_scroll(self, name: str, y: float) -> bool:
         """Where the page ``name`` is scrolled to, so going back to it returns there."""
         name = str(name)

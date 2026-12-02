@@ -421,7 +421,8 @@ def build_html(
         layout="layout has-rail" if rail else "layout",
         rail=rail,
         title=esc(shown_title),
-        query=f'<span>検索語 {esc(" ".join(terms))}</span><span>{esc(time.strftime("%Y-%m-%d %H:%M"))}</span>',
+        query=f'<span class="terms" data-terms="{esc(" ".join(terms))}">検索語 {esc(" ".join(terms))}</span>'
+              f'<span>{esc(time.strftime("%Y-%m-%d %H:%M"))}</span>',
         answer=_reading_html(reading) + _undrawn_html(undrawn) + answer_html,
         cards=(f'<h2 class="region">{_files_label(files, len(hits))}</h2>' + "".join(cards)) if cards
         else '<p class="empty">一致する箇所はありませんでした。言い方を変えて検索し直してください。</p>',
@@ -3264,6 +3265,19 @@ APP_JS = r"""(() => {
     dialog.showModal();
   }
   all("[data-settings]").forEach((b) => b.addEventListener("click", openSettings));
+
+  // the words this answer was found with: searched again by hand in the index window, to look further
+  const termsBox = document.querySelector(".query .terms[data-terms]");
+  if (termsBox && termsBox.dataset.terms.trim()) {
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "quiet search-again";
+    again.textContent = "この語で検索タブを開く";
+    again.title = "インデックスのウィンドウの検索タブで、同じ語を探します";
+    again.addEventListener("click", () => bridge().then((api) => api.search_in_window(termsBox.dataset.terms))
+      .then(() => toast("検索タブを開いています…"), failed("検索タブを開けませんでした")));
+    termsBox.after(again);
+  }
 
   // keyboard: arrows turn the page in view (or the last one used), Backspace goes back
   const inView = () => readers.find((r) => {

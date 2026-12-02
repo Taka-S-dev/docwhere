@@ -124,6 +124,28 @@ def test_the_windows_say_in_japanese_why_a_file_cannot_be_opened(tmp_path):
     assert "bridge unavailable" not in manage.MANAGE_JS and "bridge unavailable" not in viewer.APP_JS
 
 
+def test_the_reading_view_opens_the_search_tab_with_its_own_words(tmp_path, monkeypatch):
+    from docwhere import window
+
+    opened = []
+    monkeypatch.setattr(manage, "open_manager", lambda db, tab, query: opened.append((db, tab, query)))
+    api = window.Api(tmp_path / "index.db")
+    api._trusted = True
+    assert api.search_in_window("  発酵   温度 ") is True
+    for _ in range(50):
+        if opened:
+            break
+        import time
+
+        time.sleep(0.02)
+    assert opened == [(tmp_path / "index.db", "search", {"text": "発酵 温度", "scope": ""})]
+    with pytest.raises(ValueError):
+        api.search_in_window("   ")
+    assert 'class="terms" data-terms=' in viewer.RESULT_BODY.format(layout="", rail="", title="", answer="", cards="",
+                                                                    query='<span class="terms" data-terms="x">検索語 x</span>')
+    assert "api.search_in_window(termsBox.dataset.terms)" in viewer.APP_JS
+
+
 def test_both_windows_show_on_the_taskbar_as_docwhere_with_its_icon():
     import inspect
 
