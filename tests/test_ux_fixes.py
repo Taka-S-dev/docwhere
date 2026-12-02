@@ -60,6 +60,22 @@ def test_home_is_described_as_what_it_does():
     assert '["Home", "検索で開いたページに戻る"]' in viewer.APP_JS
 
 
+def test_help_lists_no_command_docwhere_starts_for_itself(capsys):
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    out = capsys.readouterr().out
+    assert "==SUPPRESS==" not in out
+    for hidden in ("reader", "manage-window", "doctor-probe"):
+        assert f"{hidden} " not in out.replace("doc-reader", "")
+    assert "search" in out and "manage" in out
+
+
+def test_commands_hidden_from_help_still_run(capsys):
+    with pytest.raises(SystemExit) as done:
+        main(["manage-window", "--help"])
+    assert done.value.code == 0
+
+
 def test_a_pdf_cut_off_half_way_is_said_to_be_damaged_not_to_need_ocr(tmp_path):
     import pymupdf
 

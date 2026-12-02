@@ -29,7 +29,7 @@ from docwhere.present import EvidenceStep, highlight, show_page
 from docwhere.progress import duration
 from docwhere.wiki import cli as wiki_cli
 
-HINT = "docwhere show --id ID prints the whole section; docwhere open N opens the hit"
+HINT = "docwhere show --id ID prints the whole section; docwhere open --id ID opens the hit"
 STALE_DAYS = 90  # status flags folders not searched for this long
 MAX_UNREADABLE_LISTED = 20
 MAX_CHANGED_LISTED = 10
@@ -238,6 +238,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--errors", action="store_true", help="list unreadable files")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_status)
+    # commands docwhere starts for itself: not listed in --help (argparse lists them as ==SUPPRESS==)
+    sub._choices_actions = [a for a in sub._choices_actions if a.help != argparse.SUPPRESS]
+    sub.metavar = "{" + ",".join(a.dest for a in sub._choices_actions) + "}"
     return parser
 
 
