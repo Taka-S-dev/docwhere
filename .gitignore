@@ -1,6 +1,7 @@
 # Allowlist: ignore everything at the root, then re-include project paths.
 /*
 !/.gitignore
+!/.github/
 !/README.md
 !/LICENSE
 !/pyproject.toml

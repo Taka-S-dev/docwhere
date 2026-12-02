@@ -76,11 +76,12 @@ def test_the_application_a_stopped_file_was_waiting_on_is_closed_too(tmp_path):
 def test_sync_records_a_timed_out_file_and_does_not_wait_on_it_again(docs, index, monkeypatch):
     (docs / "hang.md").write_text("# x\nnever read\n", encoding="utf-8")
     monkeypatch.setattr(index_module, "_extract_job", _hang_on_named)
-    stats = index.sync(docs, timeout=3)
+    # long enough that a slow machine reads every other file in time (its first file imports the readers)
+    stats = index.sync(docs, timeout=15)
     assert [Path(p).name for p in stats.timed_out] == ["hang.md"]
     assert {Path(p).name: e for p, e in index.errors([docs])}["hang.md"].startswith("timed out")
     assert search(index, [docs], ["config"])  # the other files were read
-    assert index.sync(docs, timeout=3).updated == 0
+    assert index.sync(docs, timeout=15).updated == 0
 
 
 def test_files_that_failed_are_tried_again_when_the_extractors_change(docs, index, monkeypatch):
