@@ -86,6 +86,63 @@ def test_a_folder_with_no_access_list_at_all_is_not_private(outside):
     assert settings.private(outside) is False
 
 
+def _owned_by(monkeypatch, sid) -> None:
+    """Make every file and folder look owned by ``sid``; only an elevated process can really
+    give one away, so the owner the system reports is replaced and its access list kept."""
+    import win32security
+
+    real = win32security.GetFileSecurity
+
+    class Owned:
+        def __init__(self, sd):
+            self.sd = sd
+
+        def GetSecurityDescriptorOwner(self):
+            return sid
+
+        def GetSecurityDescriptorDacl(self):
+            return self.sd.GetSecurityDescriptorDacl()
+
+    monkeypatch.setattr(win32security, "GetFileSecurity", lambda path, info: Owned(real(path, info)))
+
+
+def test_a_folder_an_elevated_administrator_made_is_owned_by_administrators_and_still_private(outside, monkeypatch):
+    import ntsecuritycon as nc
+
+    _set_rights(outside, [(_me(), nc.FILE_ALL_ACCESS), (_sid("S-1-5-32-544"), nc.FILE_ALL_ACCESS)])
+    _owned_by(monkeypatch, _sid("S-1-5-32-544"))
+    assert settings.private(outside) is True
+    settings.save_settings(outside / "index.db", title="x")
+    assert settings.load_settings(outside / "index.db")["title"] == "x"
+
+
+def test_a_folder_owned_by_anyone_else_is_not_private_whatever_its_rights(outside, monkeypatch):
+    import ntsecuritycon as nc
+
+    _set_rights(outside, [(_me(), nc.FILE_ALL_ACCESS)])
+    _owned_by(monkeypatch, _sid("S-1-5-32-545"))  # Users: whoever owns it may change its rights
+    assert settings.private(outside) is False
+
+
+def test_an_administrators_owned_folder_others_may_write_to_is_still_not_private(outside, monkeypatch):
+    import ntsecuritycon as nc
+
+    _set_rights(outside, [(_me(), nc.FILE_ALL_ACCESS), (_sid("S-1-1-0"), nc.FILE_WRITE_DATA)])
+    _owned_by(monkeypatch, _sid("S-1-5-32-544"))
+    assert settings.private(outside) is False
+
+
+def test_the_windows_key_made_by_an_elevated_administrator_is_used_again(outside, monkeypatch):
+    from docwhere import window
+
+    key = outside / "window.key"
+    key.write_bytes(b"k" * 32)
+    _owned_by(monkeypatch, _sid("S-1-5-32-544"))
+    assert window._owned_by_me(key) is True
+    _owned_by(monkeypatch, _sid("S-1-5-32-545"))
+    assert window._owned_by_me(key) is False
+
+
 def test_the_same_folder_inside_the_profile_is_trusted_as_the_users_own(outside, monkeypatch):
     import ntsecuritycon as nc
 

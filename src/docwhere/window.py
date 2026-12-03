@@ -43,6 +43,7 @@ from docwhere.settings import (
     load_settings,
     private,
     save_settings,
+    trusted_owner,
 )
 
 START_TIMEOUT = 15.0
@@ -363,7 +364,7 @@ def _owned_by_me(path: Path) -> bool:
     token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
     me = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
     owner = win32security.GetFileSecurity(str(path), win32security.OWNER_SECURITY_INFORMATION).GetSecurityDescriptorOwner()
-    return owner == me
+    return trusted_owner(owner, me)
 
 
 # ---- page signatures -------------------------------------------------------------------------

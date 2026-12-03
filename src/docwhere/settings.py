@@ -164,6 +164,18 @@ _TRUSTED_SIDS = {"S-1-5-18", "S-1-5-32-544"}
 _INHERIT_ONLY_ACE = 0x08
 
 
+def trusted_owner(owner, me) -> bool:
+    """Whether a file or folder owned by ``owner`` (a SID) counts as this user's own.
+
+    A member of Administrators running elevated owns what it makes through the Administrators
+    group, not its own account (the default on Windows Server, and where an administrator turned
+    it on), so that owner is taken as the user's too: it can write anywhere anyway.
+    """
+    import win32security
+
+    return owner == me or win32security.ConvertSidToStringSid(owner) in _TRUSTED_SIDS
+
+
 def private(folder: Path) -> bool:
     """Whether only this user can put files in ``folder`` (the index folder).
 
@@ -190,7 +202,7 @@ def private(folder: Path) -> bool:
     me = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
     info = win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION
     sd = win32security.GetFileSecurity(str(folder), info)
-    if sd.GetSecurityDescriptorOwner() != me:
+    if not trusted_owner(sd.GetSecurityDescriptorOwner(), me):
         return False
     profile = Path(os.environ.get("USERPROFILE", "")).resolve() if os.environ.get("USERPROFILE") else None
     if profile is not None and folder.is_relative_to(profile):
